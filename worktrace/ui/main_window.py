@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from pathlib import Path
 from typing import List, Optional, Tuple
 
@@ -24,9 +25,10 @@ from PyQt5.QtWidgets import (
 )
 
 from .. import APP_DISPLAY_NAME, APP_VERSION
-from ..collector import ActivityRecorder, WindowSnapshot
+from ..collector import ActivityRecorder, WindowSnapshot, get_active_window_id_x11
 from ..config import AppConfig
 from ..git_scanner import sync_git_commits
+from ..logging_utils import get_logger
 from ..scheduler import auto_generate_missing_reports
 from ..screen_analyzer import ScreenAnalyzer
 from ..shell_tracker import sync_shell_history
@@ -37,17 +39,58 @@ from .icons import ensure_desktop_icon_file, make_app_icon, make_tray_icon
 from .reports_tab import ReportsTab
 from .settings_tab import SettingsTab
 
+_logger = get_logger(__name__)
 
-class PollWorker(QThread):
+
+class PollLoopWorker(QThread):
+    """Persistent background worker that samples active windows without per-tick thread churn."""
+
     polled = pyqtSignal(object)  # WindowSnapshot
 
-    def __init__(self, recorder: ActivityRecorder) -> None:
+    def __init__(self, recorder: ActivityRecorder, interval_sec: int = 5, recording: bool = True) -> None:
         super().__init__()
         self.recorder = recorder
+        self._interval_sec = max(2, int(interval_sec))
+        self._recording = bool(recording)
+        self._stop_event = threading.Event()
+        self._wake_event = threading.Event()
+        self._state_lock = threading.Lock()
+
+    def set_recording(self, recording: bool) -> None:
+        with self._state_lock:
+            self._recording = bool(recording)
+        if recording:
+            self._wake_event.set()
+
+    def set_interval(self, interval_sec: int) -> None:
+        with self._state_lock:
+            self._interval_sec = max(2, int(interval_sec))
+        self._wake_event.set()
+
+    def trigger_now(self) -> None:
+        self._wake_event.set()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        self._wake_event.set()
 
     def run(self) -> None:
-        snap = self.recorder.poll_once()
-        self.polled.emit(snap)
+        # Brief initial delay matching previous startup behavior
+        if self._wake_event.wait(timeout=0.8):
+            self._wake_event.clear()
+        while not self._stop_event.is_set():
+            with self._state_lock:
+                is_rec = self._recording
+                interval = self._interval_sec
+            if is_rec:
+                try:
+                    snap = self.recorder.poll_once()
+                    if not self._stop_event.is_set():
+                        self.polled.emit(snap)
+                except Exception as exc:
+                    _logger.warning("Window poll error: %s", exc)
+            self._wake_event.wait(timeout=float(interval))
+            self._wake_event.clear()
 
 
 class MaintenanceWorker(QThread):
@@ -59,34 +102,44 @@ class MaintenanceWorker(QThread):
         self.config = config
         self.do_git = do_git
         self.do_reports = do_reports
+        self._cancelled = threading.Event()
+
+    def cancel(self) -> None:
+        self._cancelled.set()
 
     def run(self) -> None:
         shell_added = 0
-        if self.config.shell_history_enabled:
+        if self.config.shell_history_enabled and not self._cancelled.is_set():
             try:
                 shell_added = sync_shell_history(self.storage, self.config)
-            except Exception:
-                pass
+            except Exception as exc:
+                _logger.warning("Background shell sync failed: %s", exc)
         git_changed = False
-        if self.do_git and self.config.git_enabled:
+        if self.do_git and self.config.git_enabled and not self._cancelled.is_set():
             try:
                 res = sync_git_commits(self.storage, self.config, lookback_days=35)
                 git_changed = bool(res.get("new_commits", 0) or res.get("new_snapshots", 0))
-            except Exception:
-                pass
+            except Exception as exc:
+                _logger.warning("Background git sync failed: %s", exc)
         generated: List[Tuple[str, str]] = []
-        if self.do_reports and self.config.auto_generate_reports:
+        if self.do_reports and self.config.auto_generate_reports and not self._cancelled.is_set():
             try:
                 generated = auto_generate_missing_reports(self.storage, self.config)
-            except Exception:
-                pass
-        self.finished_task.emit(
-            {
-                "generated": generated,
-                "git_changed": git_changed,
-                "shell_added": shell_added,
-            }
-        )
+            except Exception as exc:
+                _logger.warning("Background auto report failed: %s", exc)
+        if self.do_reports and self.config.data_retention_days > 0 and not self._cancelled.is_set():
+            try:
+                self.storage.prune_old_data(self.config.data_retention_days)
+            except Exception as exc:
+                _logger.warning("Data retention prune failed: %s", exc)
+        if not self._cancelled.is_set():
+            self.finished_task.emit(
+                {
+                    "generated": generated,
+                    "git_changed": git_changed,
+                    "shell_added": shell_added,
+                }
+            )
 
 
 class VisionWorker(QThread):
@@ -129,8 +182,14 @@ class MainWindow(QMainWindow):
         self.screen_analyzer = ScreenAnalyzer(self.storage, self.config)
         self.recording = bool(self.config.auto_start_recording)
         self._force_quit = False
+        self._cleaned_up = False
         self._tray_hint_shown = False
-        self._poll_worker: Optional[PollWorker] = None
+        self._poll_worker = PollLoopWorker(
+            self.recorder,
+            interval_sec=self.config.poll_interval_sec,
+            recording=self.recording,
+        )
+        self._poll_worker.polled.connect(self._on_polled)
         self._maint_worker: Optional[MaintenanceWorker] = None
         self._vision_worker: Optional[VisionWorker] = None
         self._tick_counter = 0
@@ -144,8 +203,7 @@ class MainWindow(QMainWindow):
         self._setup_tray()
         self._setup_timers()
 
-        if self.recording:
-            QTimer.singleShot(800, self._on_poll_timer)
+        self._poll_worker.start()
         QTimer.singleShot(2500, lambda: self._run_maintenance(do_git=True, do_reports=True))
 
     def _build_ui(self) -> None:
@@ -240,7 +298,7 @@ class MainWindow(QMainWindow):
         self.tray = QSystemTrayIcon(make_tray_icon(self.recording), self)
         self.tray.setToolTip(f"{APP_DISPLAY_NAME} - 记录中" if self.recording else f"{APP_DISPLAY_NAME} - 已暂停")
 
-        menu = QMenu()
+        self.tray_menu = QMenu(self)
         self.act_show = QAction("打开主界面", self)
         self.act_show.triggered.connect(self.bring_to_front)
 
@@ -256,15 +314,15 @@ class MainWindow(QMainWindow):
         self.act_quit = QAction("完全退出", self)
         self.act_quit.triggered.connect(self.quit_app)
 
-        menu.addAction(self.act_show)
-        menu.addAction(self.act_toggle)
-        menu.addSeparator()
-        menu.addAction(self.act_quick_note)
-        menu.addAction(self.act_today_report)
-        menu.addSeparator()
-        menu.addAction(self.act_quit)
+        self.tray_menu.addAction(self.act_show)
+        self.tray_menu.addAction(self.act_toggle)
+        self.tray_menu.addSeparator()
+        self.tray_menu.addAction(self.act_quick_note)
+        self.tray_menu.addAction(self.act_today_report)
+        self.tray_menu.addSeparator()
+        self.tray_menu.addAction(self.act_quit)
 
-        self.tray.setContextMenu(menu)
+        self.tray.setContextMenu(self.tray_menu)
         self.tray.activated.connect(self._on_tray_activated)
         if QSystemTrayIcon.isSystemTrayAvailable():
             self.tray.show()
@@ -277,10 +335,6 @@ class MainWindow(QMainWindow):
                 self.bring_to_front()
 
     def _setup_timers(self) -> None:
-        self.poll_timer = QTimer(self)
-        self.poll_timer.timeout.connect(self._on_poll_timer)
-        self.poll_timer.start(max(2, self.config.poll_interval_sec) * 1000)
-
         # Fast shell sync every 30s (realtime hook + active /proc terminal commands)
         self.shell_timer = QTimer(self)
         self.shell_timer.timeout.connect(lambda: self._run_maintenance(do_git=False, do_reports=False))
@@ -303,17 +357,8 @@ class MainWindow(QMainWindow):
         else:
             self.vision_timer.stop()
 
-    def _on_poll_timer(self) -> None:
-        if not self.recording:
-            self.dashboard_tab.update_live_status(False, None)
-            return
-        if self._poll_worker and self._poll_worker.isRunning():
-            return
-        self._poll_worker = PollWorker(self.recorder)
-        self._poll_worker.polled.connect(self._on_polled)
-        self._poll_worker.start()
-
     def _on_polled(self, snap: WindowSnapshot) -> None:
+        self.dashboard_tab.sync_date_if_midnight_passed()
         self.dashboard_tab.update_live_status(self.recording, snap)
         self._tick_counter += 1
         if self.isVisible() and self.pages.currentIndex() == 0 and self._tick_counter % 3 == 0:
@@ -328,11 +373,19 @@ class MainWindow(QMainWindow):
         self._trigger_vision_capture(manual=False)
 
     def _capture_screen_png(self) -> Optional[bytes]:
-        """Capture primary screen on the GUI thread using Qt5 native X11 grabWindow."""
+        """Capture active window (if configured) or primary screen via Qt5 native X11 grabWindow."""
         screen = QApplication.primaryScreen()
         if not screen:
             return None
-        pixmap = screen.grabWindow(0)
+        pixmap = None
+        if self.config.vision_capture_active_window_only:
+            wid = get_active_window_id_x11()
+            if wid is not None:
+                candidate = screen.grabWindow(wid)
+                if not candidate.isNull():
+                    pixmap = candidate
+        if pixmap is None:
+            pixmap = screen.grabWindow(0)
         if pixmap.isNull():
             return None
         buf = QBuffer()
@@ -362,6 +415,7 @@ class MainWindow(QMainWindow):
         if manual:
             self.git_notes_tab.set_vision_busy(True, "正在调用视觉模型分析当前屏幕工作内容...")
 
+        self.screen_analyzer.config = self.config.clone()
         self._vision_worker = VisionWorker(
             self.screen_analyzer,
             png_bytes=png_bytes,
@@ -385,7 +439,7 @@ class MainWindow(QMainWindow):
     def _run_maintenance(self, do_git: bool = True, do_reports: bool = True) -> None:
         if self._maint_worker and self._maint_worker.isRunning():
             return
-        self._maint_worker = MaintenanceWorker(self.storage, self.config, do_git=do_git, do_reports=do_reports)
+        self._maint_worker = MaintenanceWorker(self.storage, self.config.clone(), do_git=do_git, do_reports=do_reports)
         self._maint_worker.finished_task.connect(self._on_maintenance_done)
         self._maint_worker.start()
 
@@ -417,6 +471,7 @@ class MainWindow(QMainWindow):
 
     def toggle_recording(self) -> None:
         self.recording = not self.recording
+        self._poll_worker.set_recording(self.recording)
         if not self.recording:
             self.recorder.reset_session()
             self.sidebar_status.setText("● 后台记录已暂停")
@@ -428,7 +483,6 @@ class MainWindow(QMainWindow):
             self.sidebar_status.setStyleSheet("color: #16A34A; font-size: 12px; font-weight: 600; padding: 6px;")
             self.act_toggle.setText("暂停后台记录")
             self.tray.setToolTip(f"{APP_DISPLAY_NAME} - 记录中")
-            QTimer.singleShot(200, self._on_poll_timer)
 
         self.tray.setIcon(make_tray_icon(self.recording))
         self.dashboard_tab.update_live_status(self.recording, self.recorder.last_snapshot)
@@ -450,13 +504,14 @@ class MainWindow(QMainWindow):
         self.reports_tab.generate_today_daily()
 
     def _on_settings_saved(self) -> None:
-        self.poll_timer.setInterval(max(2, self.config.poll_interval_sec) * 1000)
+        self._poll_worker.set_interval(self.config.poll_interval_sec)
         self._apply_vision_timer()
 
     def bring_to_front(self) -> None:
         self.showNormal()
         self.raise_()
         self.activateWindow()
+        self.dashboard_tab.sync_date_if_midnight_passed()
         if self.pages.currentIndex() == 0:
             self.dashboard_tab.refresh_data()
 
@@ -479,19 +534,43 @@ class MainWindow(QMainWindow):
     def quit_app(self) -> None:
         self._force_quit = True
         self._cleanup_before_exit()
+        self.hide()
         QApplication.quit()
 
     def _cleanup_before_exit(self) -> None:
+        if self._cleaned_up:
+            return
+        self._cleaned_up = True
+
         try:
             self.settings_tab.save_silently()
         except Exception:
             pass
-        self.poll_timer.stop()
         self.shell_timer.stop()
         self.maint_timer.stop()
         self.vision_timer.stop()
-        for w in (self._poll_worker, self._maint_worker, self._vision_worker, self.reports_tab._worker, self.git_notes_tab._git_worker):
+
+        self._poll_worker.stop()
+        if self._maint_worker:
+            self._maint_worker.cancel()
+
+        workers = (
+            self._poll_worker,
+            self._maint_worker,
+            self._vision_worker,
+            self.reports_tab._worker,
+            self.git_notes_tab._git_worker,
+            self.git_notes_tab._shell_worker,
+            self.settings_tab._test_worker,
+        )
+        still_running = False
+        for w in workers:
             if w and w.isRunning():
-                w.wait(1500)
+                if not w.wait(3000):
+                    still_running = True
+                    _logger.warning("Background worker %s did not finish before exit timeout", type(w).__name__)
+
+        self.recorder.close()
         self.tray.hide()
-        self.storage.close()
+        if not still_running:
+            self.storage.close()

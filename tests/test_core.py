@@ -24,9 +24,11 @@ sys.path.insert(0, str(PROJECT_ROOT))
 from worktrace.collector import ActivityRecorder, classify_app, extract_window_context, parse_xprop_output
 from worktrace.config import AppConfig
 from worktrace.git_scanner import discover_git_repos, sync_git_commits
+from worktrace.privacy import is_sensitive_text, redact_secrets
 from worktrace.scheduler import auto_generate_missing_reports
 from worktrace.screen_analyzer import ScreenAnalyzer, compress_and_fingerprint, fingerprint_diff_ratio
 from worktrace.shell_tracker import (
+    _sync_realtime_events,
     categorize_command,
     import_recent_history,
     install_shell_hook,
@@ -40,6 +42,7 @@ from worktrace.storage import Storage
 from worktrace.summarizer import (
     _build_llm_prompt,
     collect_period_data,
+    extract_chat_content,
     generate_summary,
     make_daily_period,
     make_monthly_period,
@@ -380,6 +383,261 @@ class TestWorkTraceCore(unittest.TestCase):
         r_tab.close()
         g_tab.close()
         s_tab.close()
+
+    def test_single_instance_handshake_ack_and_unresponsive_peer(self) -> None:
+        os.environ["QT_QPA_PLATFORM"] = "offscreen"
+        from PyQt5.QtNetwork import QLocalServer
+        from PyQt5.QtWidgets import QApplication
+        from worktrace.__main__ import _notify_existing_instance
+
+        app = QApplication.instance() or QApplication([])
+        srv_name = f"worktrace-test-{os.getpid()}-{int(time.time() * 1000)}"
+        QLocalServer.removeServer(srv_name)
+        srv = QLocalServer()
+        self.assertTrue(srv.listen(srv_name))
+        try:
+            # 1. Active peer responds with OK
+            def _reply_ok() -> None:
+                c = srv.nextPendingConnection()
+                if c:
+                    c.waitForReadyRead(200)
+                    c.readAll()
+                    c.write(b"OK")
+                    c.flush()
+                    c.waitForBytesWritten(200)
+                    c.close()
+
+            srv.newConnection.connect(_reply_ok)
+            result = {}
+            # Run client call in background thread so main Qt event loop processes _reply_ok
+            t = threading.Thread(target=lambda: result.setdefault("ok", _notify_existing_instance(srv_name, ack_timeout_ms=400)))
+            t.start()
+            deadline = time.monotonic() + 2.0
+            while t.is_alive() and time.monotonic() < deadline:
+                app.processEvents()
+                time.sleep(0.01)
+            t.join(timeout=1.0)
+            self.assertTrue(result.get("ok"))
+
+            # 2. Unresponsive peer (e.g. suspended with Ctrl+Z) returns True without hanging
+            srv.newConnection.disconnect(_reply_ok)
+            with mock.patch("sys.stderr", new_callable=io.StringIO) as fake_err:
+                self.assertTrue(_notify_existing_instance(srv_name, ack_timeout_ms=100))
+                self.assertIn("Ctrl+Z", fake_err.getvalue())
+        finally:
+            srv.close()
+            QLocalServer.removeServer(srv_name)
+
+    def test_recorder_idle_rollback_and_min_session_cleanup(self) -> None:
+        cfg = AppConfig(poll_interval_sec=5, idle_threshold_sec=300, min_session_sec=10)
+        rec = ActivityRecorder(self.storage, cfg)
+        base_ts = 1700000000.0
+
+        # Active work for 60s, then user leaves desk; idle reaches 300s at base_ts + 360s
+        with mock.patch.object(rec.idle_detector, "get_idle_seconds", side_effect=[0.0, 0.0, 300.0]), mock.patch(
+            "worktrace.collector.get_active_window_x11",
+            return_value=("Code", "main.py - proj - Visual Studio Code", 10),
+        ):
+            rec.poll_once(now=base_ts)
+            rec.poll_once(now=base_ts + 60)
+            rec.poll_once(now=base_ts + 360)
+
+        rows = self.storage.get_activities(base_ts - 20, base_ts + 500)
+        self.assertEqual(len(rows), 1)
+        # Rolled back by 300s idle -> end_ts should be base_ts + 60
+        self.assertAlmostEqual(rows[0].end_ts, base_ts + 60.0, places=2)
+
+        # Transient 2-second switch should be removed when switching to another window
+        with mock.patch.object(rec.idle_detector, "get_idle_seconds", return_value=0.0), mock.patch(
+            "worktrace.collector.get_active_window_x11",
+            side_effect=[
+                ("firefox", "Temp Tab - Firefox", 20),
+                ("Code", "other.py - proj - Visual Studio Code", 10),
+            ],
+        ):
+            rec.poll_once(now=base_ts + 400)
+            rec.poll_once(now=base_ts + 402)
+
+        all_rows = self.storage.get_activities(base_ts - 20, base_ts + 500)
+        titles = [r.window_title for r in all_rows]
+        self.assertNotIn("Temp Tab - Firefox", titles)
+        self.assertIn("other.py - proj - Visual Studio Code", titles)
+        rec.close()
+
+    def test_privacy_detection_and_redaction(self) -> None:
+        samples = [
+            "curl -u admin:supersecret https://api.example.com/v1",
+            "psql postgresql://alice:p4ssw0rd@db.internal:5432/prod",
+            "export ANTHROPIC_API_KEY=sk-ant-api03-1234567890abcdef",
+            "token=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
+        ]
+        for s in samples:
+            self.assertTrue(is_sensitive_text(s), msg=f"Expected sensitive: {s}")
+            redacted = redact_secrets(s)
+            self.assertNotIn("supersecret", redacted)
+            self.assertNotIn("p4ssw0rd", redacted)
+            self.assertNotIn("1234567890abcdef", redacted)
+            self.assertNotIn("dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U", redacted)
+            self.assertIn("[REDACTED", redacted)
+
+    def test_shell_partial_line_rotation_and_cross_source_dedup(self) -> None:
+        events = self.tmp / "shell_events.tsv"
+        now = time.time()
+        # Write a complete line + an incomplete line (no trailing newline)
+        events.write_bytes(
+            f"{int(now)}\t/tmp/ws\tpytest tests/test_core.py\n{int(now)}\t/tmp/ws\tpartial_cmd".encode("utf-8")
+        )
+        added1 = _sync_realtime_events(self.storage, events_file=events, rotate_bytes=1024 * 1024)
+        self.assertEqual(added1, 1)
+
+        # Finish the partial line
+        with events.open("ab") as f:
+            f.write(b"_finished\n")
+        added2 = _sync_realtime_events(self.storage, events_file=events, rotate_bytes=1024 * 1024)
+        self.assertEqual(added2, 1)
+
+        # Same command coming from bash history within +-90s should be deduplicated
+        hist = self.tmp / ".bash_history"
+        hist.write_text(f"#{int(now) + 5}\npytest tests/test_core.py\n", encoding="utf-8")
+        # Initialize anchor first, then append duplicate
+        hist.write_text("echo init\n", encoding="utf-8")
+        sync_shell_history(self.storage, self.config, history_files=[("bash", hist)], events_file=events, scan_procs=False)
+        with hist.open("a", encoding="utf-8") as f:
+            f.write(f"#{int(now) + 5}\npytest tests/test_core.py\n")
+        added_dup = sync_shell_history(
+            self.storage, self.config, history_files=[("bash", hist)], events_file=events, scan_procs=False
+        )
+        self.assertEqual(added_dup, 0)
+
+        # Verify file rotation when size exceeds small threshold
+        with events.open("ab") as f:
+            f.write(f"{int(now) + 120}\t/tmp/ws\tcolcon build --packages-select demo\n".encode("utf-8"))
+        added3 = _sync_realtime_events(self.storage, events_file=events, rotate_bytes=10)
+        self.assertEqual(added3, 1)
+        self.assertEqual(events.stat().st_size, 0)
+
+    def test_git_chinese_filename_unborn_staged_and_exact_new_count(self) -> None:
+        repo = self.tmp / "utf8_repo"
+        repo.mkdir()
+        subprocess.run(["git", "init"], cwd=repo, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(["git", "config", "user.name", "Tester"], cwd=repo, check=True)
+        subprocess.run(["git", "config", "user.email", "tester@example.com"], cwd=repo, check=True)
+
+        # Unborn repo (no commits yet) with staged file
+        staged_file = repo / "中文脚本.py"
+        staged_file.write_text("def hello():\n    return '你好'\n", encoding="utf-8")
+        subprocess.run(["git", "add", "中文脚本.py"], cwd=repo, check=True)
+
+        res0 = sync_git_commits(self.storage, self.config, lookback_days=7, force_rediscover=True)
+        self.assertEqual(res0["new_snapshots"], 1)
+        snaps = self.storage.get_code_snapshots(time.time() - 3600, time.time() + 3600)
+        self.assertTrue(any("中文脚本.py" in s.changed_files for s in snaps))
+
+        # Commit and check exact new_commits count on initial vs re-sync (when diff is missing)
+        subprocess.run(["git", "commit", "-m", "feat: add chinese script"], cwd=repo, check=True, stdout=subprocess.DEVNULL)
+        res1 = sync_git_commits(self.storage, self.config, lookback_days=7, force_rediscover=True)
+        self.assertEqual(res1["new_commits"], 1)
+
+        # Re-syncing existing commit should report 0 new_commits even if diff was updated
+        res2 = sync_git_commits(self.storage, self.config, lookback_days=7, force_rediscover=True)
+        self.assertEqual(res2["new_commits"], 0)
+
+    def test_summarizer_budget_redaction_and_content_extraction(self) -> None:
+        today = dt.date.today()
+        now_ts = time.time()
+        # Seed huge commit diffs to ensure later sections (IDE, shell) are NOT starved
+        commits = []
+        for i in range(15):
+            commits.append(
+                {
+                    "repo_name": "big_repo",
+                    "repo_path": "/tmp/big_repo",
+                    "commit_hash": f"{i:040x}",
+                    "author": "Tester <t@example.com>",
+                    "committed_ts": now_ts - 60 * i,
+                    "message": f"commit {i}",
+                    "files_changed": 1,
+                    "insertions": 10,
+                    "deletions": 2,
+                    "changed_files": f"mod_{i}.py",
+                    "diff_summary": "+ line\n" * 120,
+                }
+            )
+        self.storage.upsert_git_commits(commits)
+        self.storage.insert_activity(
+            now_ts - 600,
+            now_ts,
+            600,
+            "VS Code",
+            "Code",
+            "编程开发",
+            "secret_check.py - my_proj - Visual Studio Code",
+            1,
+            project_name="my_proj",
+            file_name="secret_check.py",
+        )
+        self.storage.insert_shell_commands(
+            [
+                {
+                    "executed_ts": now_ts,
+                    "shell": "bash",
+                    "command": "curl -u bob:topsecret999 https://internal.local/api",
+                    "category": "容器与运维",
+                }
+            ]
+        )
+
+        period = make_daily_period(today)
+        data = collect_period_data(self.storage, period)
+        _, prompt = _build_llm_prompt(data)
+        self.assertIn("secret_check.py", prompt)
+        self.assertIn("https://internal.local/api", prompt)
+        self.assertNotIn("topsecret999", prompt)
+        self.assertIn("[REDACTED]", prompt)
+
+        # extract_chat_content handles None and list-format content
+        with self.assertRaises(RuntimeError):
+            extract_chat_content({"choices": [{"message": {"content": None}}]}, "{}")
+        self.assertEqual(
+            extract_chat_content(
+                {"choices": [{"message": {"content": [{"type": "text", "text": "汇总完成"}]}}]},
+                "{}",
+            ),
+            "汇总完成",
+        )
+
+    def test_storage_daily_stats_retention_and_config_corrupt_backup(self) -> None:
+        # Cross-day activity splitting
+        d1 = dt.date.today() - dt.timedelta(days=1)
+        d2 = dt.date.today()
+        midnight = dt.datetime.combine(d2, dt.time.min).timestamp()
+        self.storage.insert_activity(midnight - 120, midnight + 180, 300, "VS Code", "Code", "编程开发", "a.py", 1)
+        daily = self.storage.get_daily_active_seconds(midnight - 3600, midnight + 3600)
+        self.assertAlmostEqual(daily[d1.strftime("%Y-%m-%d")], 120.0, places=1)
+        self.assertAlmostEqual(daily[d2.strftime("%Y-%m-%d")], 180.0, places=1)
+
+        # Data retention pruning keeps reports/notes while removing old raw telemetry
+        old_ts = time.time() - 40 * 86400
+        self.storage.insert_activity(old_ts - 60, old_ts, 60, "VS Code", "Code", "编程开发", "old.py", 1)
+        self.storage.add_note("keep old note", created_ts=old_ts)
+        pruned = self.storage.prune_old_data(30)
+        self.assertGreaterEqual(pruned["activities"], 1)
+        self.assertEqual(len(self.storage.get_notes(old_ts - 60, old_ts + 60)), 1)
+
+        # Idempotent close
+        self.storage.close()
+        self.storage.close()
+
+        # Corrupt config backup & clone()
+        cfg_path = self.tmp / "corrupt_config.json"
+        cfg_path.write_text("{not valid json", encoding="utf-8")
+        loaded = AppConfig.load(cfg_path)
+        self.assertIsInstance(loaded, AppConfig)
+        backups = list(self.tmp.glob("corrupt_config.json.corrupt.*"))
+        self.assertEqual(len(backups), 1)
+        cloned = loaded.clone()
+        cloned.git_scan_roots.append("/tmp/extra")
+        self.assertNotIn("/tmp/extra", loaded.git_scan_roots)
 
 
 if __name__ == "__main__":

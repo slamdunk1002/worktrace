@@ -24,13 +24,23 @@
    - 综合代码 Diff、未提交改动、编辑文件、终端命令、视觉洞察和手动笔记，回答**“完成了什么功能、修改了哪些模块、排查解决了什么问题”**。
    - 支持大模型 AI 总结（DeepSeek / OpenAI / 通义千问 / Gemini / 本地 Ollama）与离线本地统计模板兜底。
 
+## 依赖与运行环境
+
+- **系统环境**：推荐 Ubuntu **X11 / Xorg** 桌面环境（Wayland 下窗口焦点/截屏采集受限，但 Git、终端命令与手动笔记仍可正常工作）。需要系统已安装 `xprop`（通常随 `x11-utils` 自带）。
+- **Python 依赖**：见 [requirements.txt](requirements.txt)（`PyQt5`、`Pillow`），可通过以下任一方式安装：
+  ```bash
+  sudo apt install python3-pyqt5 python3-pil x11-utils
+  # 或
+  pip install -r requirements.txt
+  ```
+
 ## 快速启动
 
-- **图形方式**：在 Ubuntu 应用菜单中搜索 **WorkTrace 工作迹** 点击启动（可右键固定到 Dock）。
+- **图形方式**：运行 `./install_desktop.sh` 后，在 Ubuntu 应用菜单中搜索 **WorkTrace 工作迹** 点击启动（可右键固定到 Dock）。
 - **命令行方式**：
   ```bash
-  /home/ted/worktrace/run.sh
-  # 或
+  ./run.sh
+  # 或安装桌面快捷方式后直接运行
   worktrace
   ```
 
@@ -38,5 +48,6 @@
 
 - **配置文件**：`~/.config/worktrace/config.json`（权限 `600`）
 - **本地数据库**：`~/.local/share/worktrace/worktrace.db`
+- **运行日志**：`~/.local/share/worktrace/worktrace.log`
 - **默认导出目录**：`~/Documents/WorkTraceReports/`
 - **开机自启项**：`~/.config/autostart/worktrace.desktop`

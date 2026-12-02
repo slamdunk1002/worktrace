@@ -12,9 +12,13 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from .config import AppConfig
+from .logging_utils import get_logger
 from .storage import Storage
 
+_logger = get_logger(__name__)
 _GIT_SYNC_LOCK = threading.Lock()
+_REPO_DISCOVERY_CACHE: Dict[Tuple[Tuple[str, ...], int], Tuple[float, List[Path]]] = {}
+_REPO_CACHE_TTL_SEC = 15 * 60
 
 
 SKIP_DIR_NAMES: Set[str] = {
@@ -53,9 +57,51 @@ SKIP_DIR_NAMES: Set[str] = {
 }
 
 NOISE_FILE_EXTS: Set[str] = {
-    ".lock", ".png", ".jpg", ".jpeg", ".gif", ".ico", ".pdf", ".npz", ".npy",
-    ".pt", ".pth", ".onnx", ".bin", ".so", ".a", ".o", ".pyc", ".whl", ".zip", ".tar", ".gz",
+    ".lock", ".png", ".jpg", ".jpeg", ".gif", ".ico", ".svg", ".pdf", ".npz", ".npy",
+    ".pt", ".pth", ".onnx", ".bin", ".so", ".a", ".o", ".pyc", ".whl", ".zip", ".tar",
+    ".gz", ".map", ".csv",
 }
+NOISE_FILE_SUFFIXES: Tuple[str, ...] = (
+    "package-lock.json",
+    "yarn.lock",
+    "poetry.lock",
+    ".min.js",
+    ".min.css",
+)
+
+
+def _run_git_limited(cmd: List[str], timeout: float = 6.0, max_bytes: int = 512_000) -> str:
+    """Run a git command and stop reading stdout once max_bytes is reached."""
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+    )
+    chunks: List[bytes] = []
+    total = 0
+    deadline = time.monotonic() + timeout
+    try:
+        assert proc.stdout is not None
+        while total < max_bytes:
+            if time.monotonic() > deadline:
+                proc.kill()
+                break
+            chunk = proc.stdout.read(min(32768, max_bytes - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if total >= max_bytes:
+            proc.terminate()
+        try:
+            proc.wait(timeout=1.0)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=1.0)
+    finally:
+        if proc.stdout:
+            proc.stdout.close()
+    return b"".join(chunks).decode("utf-8", errors="ignore")
 
 
 def get_default_git_author() -> str:
@@ -128,8 +174,10 @@ def compact_unified_diff(raw_diff: str, max_chars: int = 1400, max_lines_per_fil
         if line.startswith("diff --git "):
             parts = line.split(" b/", 1)
             cur_file = parts[1].strip() if len(parts) == 2 else line
+            if len(cur_file) >= 2 and cur_file[0] == '"' and cur_file[-1] == '"':
+                cur_file = cur_file[1:-1]
             ext = Path(cur_file).suffix.lower()
-            skip_cur_file = ext in NOISE_FILE_EXTS or cur_file.endswith(("package-lock.json", "yarn.lock", "poetry.lock"))
+            skip_cur_file = ext in NOISE_FILE_EXTS or cur_file.endswith(NOISE_FILE_SUFFIXES)
             file_line_budget = max_lines_per_file
             if not skip_cur_file:
                 entry = f"文件: {cur_file}"
@@ -172,22 +220,37 @@ def _extract_commit_diff(repo_path: Path, commit_hash: str) -> Tuple[str, str]:
     diff_summary = ""
     try:
         files_out = subprocess.check_output(
-            ["git", "-C", str(repo_path), "diff-tree", "--root", "--no-commit-id", "--name-only", "-r", commit_hash],
+            [
+                "git",
+                "-c",
+                "core.quotepath=false",
+                "-C",
+                str(repo_path),
+                "diff-tree",
+                "--root",
+                "--no-commit-id",
+                "--name-only",
+                "-r",
+                commit_hash,
+            ],
             text=True,
             stderr=subprocess.DEVNULL,
+            errors="ignore",
             timeout=5,
         )
         file_list = [f.strip() for f in files_out.splitlines() if f.strip()]
         changed_files = ", ".join(file_list[:15])
         if len(file_list) > 15:
             changed_files += f" (+{len(file_list) - 15})"
-    except Exception:
-        pass
+    except Exception as exc:
+        _logger.debug("diff-tree failed for %s@%s: %s", repo_path, commit_hash[:7], exc)
 
     try:
-        raw_diff = subprocess.check_output(
+        raw_diff = _run_git_limited(
             [
                 "git",
+                "-c",
+                "core.quotepath=false",
                 "-C",
                 str(repo_path),
                 "show",
@@ -196,14 +259,12 @@ def _extract_commit_diff(repo_path: Path, commit_hash: str) -> Tuple[str, str]:
                 "--unified=0",
                 commit_hash,
             ],
-            text=True,
-            stderr=subprocess.DEVNULL,
-            errors="ignore",
-            timeout=6,
+            timeout=6.0,
+            max_bytes=512_000,
         )
         diff_summary = compact_unified_diff(raw_diff, max_chars=1200, max_lines_per_file=12)
-    except Exception:
-        pass
+    except Exception as exc:
+        _logger.debug("git show failed for %s@%s: %s", repo_path, commit_hash[:7], exc)
 
     return changed_files, diff_summary
 
@@ -400,7 +461,7 @@ def capture_working_tree_snapshot(repo_path: Path) -> Optional[Dict[str, Any]]:
     """
     try:
         status_out = subprocess.check_output(
-            ["git", "-C", str(repo_path), "status", "--porcelain"],
+            ["git", "-c", "core.quotepath=false", "-C", str(repo_path), "status", "--porcelain"],
             text=True,
             stderr=subprocess.DEVNULL,
             errors="ignore",
@@ -431,45 +492,56 @@ def capture_working_tree_snapshot(repo_path: Path) -> Optional[Dict[str, Any]]:
             continue
         code = line[:2]
         fpath = line[3:].strip()
+        if len(fpath) >= 2 and fpath[0] == '"' and fpath[-1] == '"':
+            fpath = fpath[1:-1]
         if code == "??":
             untracked_list.append(fpath)
         else:
             changed_list.append(fpath)
 
-    # Try diff against HEAD (includes both staged and unstaged); fallback to plain git diff
+    # Try diff against HEAD (includes both staged and unstaged); if unborn HEAD, combine --cached + unstaged
     raw_diff = ""
-    shortstat = ""
-    for diff_args in (
-        ["diff", "HEAD", "--no-color", "--unified=0"],
-        ["diff", "--no-color", "--unified=0"],
-    ):
-        try:
-            raw_diff = subprocess.check_output(
-                ["git", "-C", str(repo_path), *diff_args],
-                text=True,
-                stderr=subprocess.DEVNULL,
-                errors="ignore",
-                timeout=6,
-            )
-            shortstat = subprocess.check_output(
-                ["git", "-C", str(repo_path), *diff_args[:2], "--shortstat"],
-                text=True,
-                stderr=subprocess.DEVNULL,
-                errors="ignore",
-                timeout=4,
-            )
-            break
-        except Exception:
-            continue
-
     insertions = 0
     deletions = 0
-    m_i = _STAT_INS_RE.search(shortstat)
-    m_d = _STAT_DEL_RE.search(shortstat)
-    if m_i:
-        insertions = int(m_i.group(1))
-    if m_d:
-        deletions = int(m_d.group(1))
+    try:
+        subprocess.check_output(
+            ["git", "-C", str(repo_path), "rev-parse", "--verify", "HEAD"],
+            stderr=subprocess.DEVNULL,
+            timeout=3,
+        )
+        has_head = True
+    except Exception:
+        has_head = False
+
+    diff_cmd_sets = (
+        ([["diff", "HEAD"]],)
+        if has_head
+        else ([["diff", "--cached"], ["diff"]],)
+    )
+    for cmd_group in diff_cmd_sets:
+        raw_parts: List[str] = []
+        for base_args in cmd_group:
+            try:
+                part_diff = _run_git_limited(
+                    ["git", "-c", "core.quotepath=false", "-C", str(repo_path), *base_args, "--no-color", "--unified=0"],
+                    timeout=6.0,
+                    max_bytes=512_000,
+                )
+                if part_diff:
+                    raw_parts.append(part_diff)
+                stat_out = subprocess.check_output(
+                    ["git", "-C", str(repo_path), *base_args, "--shortstat"],
+                    text=True,
+                    stderr=subprocess.DEVNULL,
+                    errors="ignore",
+                    timeout=4,
+                )
+                _, ins, dels = _parse_shortstat_text(stat_out)
+                insertions += ins
+                deletions += dels
+            except Exception as exc:
+                _logger.debug("working tree diff failed for %s: %s", repo_path, exc)
+        raw_diff = "\n".join(raw_parts)
 
     diff_summary = compact_unified_diff(raw_diff, max_chars=1600, max_lines_per_file=16)
     if untracked_list:
@@ -494,10 +566,25 @@ def capture_working_tree_snapshot(repo_path: Path) -> Optional[Dict[str, Any]]:
     }
 
 
+def _get_cached_repos(roots: List[str], max_depth: int, force_rediscover: bool = False) -> List[Path]:
+    key = (tuple(roots), max_depth)
+    now = time.monotonic()
+    if not force_rediscover and key in _REPO_DISCOVERY_CACHE:
+        ts, cached = _REPO_DISCOVERY_CACHE[key]
+        if (now - ts) < _REPO_CACHE_TTL_SEC:
+            existing = [p for p in cached if p.exists()]
+            if len(existing) == len(cached):
+                return existing
+    repos = discover_git_repos(roots, max_depth=max_depth)
+    _REPO_DISCOVERY_CACHE[key] = (now, repos)
+    return repos
+
+
 def sync_git_commits(
     storage: Storage,
     config: AppConfig,
     lookback_days: int = 35,
+    force_rediscover: bool = False,
 ) -> Dict[str, Any]:
     """Discover repos, incrementally sync new commits (with diff summaries), and snapshot uncommitted code changes."""
     if not config.git_enabled or not config.git_scan_roots:
@@ -509,7 +596,11 @@ def sync_git_commits(
         if config.git_only_my_commits:
             author_filter = config.git_author_filter.strip() or get_default_git_author()
 
-        repos = discover_git_repos(config.git_scan_roots, max_depth=config.git_scan_depth)
+        repos = _get_cached_repos(
+            config.git_scan_roots,
+            max_depth=config.git_scan_depth,
+            force_rediscover=force_rediscover,
+        )
         all_commits: List[Dict[str, Any]] = []
         new_snapshots = 0
 

@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import sqlite3
 import threading
 import time
+from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from .config import DB_FILE
+from .config import DB_FILE, SCREENSHOT_DIR
+from .logging_utils import ensure_secure_dir, get_logger
+
+_logger = get_logger(__name__)
 
 
 @dataclass
@@ -116,6 +121,7 @@ CREATE TABLE IF NOT EXISTS activities (
 );
 CREATE INDEX IF NOT EXISTS idx_activities_start ON activities(start_ts);
 CREATE INDEX IF NOT EXISTS idx_activities_end ON activities(end_ts);
+CREATE INDEX IF NOT EXISTS idx_activities_start_end ON activities(start_ts, end_ts);
 CREATE INDEX IF NOT EXISTS idx_activities_app ON activities(app_name);
 
 CREATE TABLE IF NOT EXISTS notes (
@@ -206,13 +212,15 @@ class Storage:
 
     def __init__(self, db_path: Path = DB_FILE):
         self.db_path = Path(db_path)
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        ensure_secure_dir(self.db_path.parent)
         self._lock = threading.RLock()
-        self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+        self._closed = False
+        self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False, timeout=10.0)
         self._conn.row_factory = sqlite3.Row
         with self._lock:
             self._conn.execute("PRAGMA journal_mode=WAL;")
             self._conn.execute("PRAGMA synchronous=NORMAL;")
+            self._conn.execute("PRAGMA busy_timeout=5000;")
             self._conn.executescript(SCHEMA_SQL)
             self._migrate_columns()
             self._conn.commit()
@@ -240,6 +248,9 @@ class Storage:
 
     def close(self) -> None:
         with self._lock:
+            if self._closed:
+                return
+            self._closed = True
             self._conn.close()
 
     # ---------- KV State ----------
@@ -408,7 +419,11 @@ class Storage:
         with self._lock:
             rows = self._conn.execute(
                 """
-                SELECT app_name, category, window_title, project_name, file_name,
+                SELECT app_name,
+                       MAX(category) AS category,
+                       window_title,
+                       MAX(project_name) AS project_name,
+                       MAX(file_name) AS file_name,
                        SUM(MAX(0.0, MIN(end_ts, ?) - MAX(start_ts, ?))) AS total_sec,
                        COUNT(*) AS sessions
                 FROM activities
@@ -421,6 +436,52 @@ class Storage:
                 (end_ts, start_ts, start_ts, end_ts, limit),
             ).fetchall()
         return [dict(r) for r in rows]
+
+    def get_daily_active_seconds(self, start_ts: float, end_ts: float) -> Dict[str, float]:
+        """Compute per-day active seconds across [start_ts, end_ts] using a single SQL query."""
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT start_ts, end_ts
+                FROM activities
+                WHERE end_ts >= ? AND start_ts <= ?
+                """,
+                (start_ts, end_ts),
+            ).fetchall()
+
+        daily: Dict[str, float] = defaultdict(float)
+        for row in rows:
+            s = max(float(row["start_ts"]), start_ts)
+            e = min(float(row["end_ts"]), end_ts)
+            if e <= s:
+                continue
+            cur = dt.datetime.fromtimestamp(s).date()
+            end_d = dt.datetime.fromtimestamp(e).date()
+            while cur <= end_d:
+                day_start = dt.datetime.combine(cur, dt.time.min).timestamp()
+                day_end = dt.datetime.combine(cur + dt.timedelta(days=1), dt.time.min).timestamp()
+                seg = min(e, day_end) - max(s, day_start)
+                if seg > 0:
+                    daily[cur.strftime("%Y-%m-%d")] += seg
+                cur += dt.timedelta(days=1)
+        return dict(daily)
+
+    def has_period_data(self, start_ts: float, end_ts: float) -> bool:
+        """Fast check whether any work evidence exists within [start_ts, end_ts]."""
+        if self.get_total_active_seconds(start_ts, end_ts) >= 60:
+            return True
+        queries = (
+            ("SELECT 1 FROM git_commits WHERE committed_ts >= ? AND committed_ts <= ? LIMIT 1", (start_ts, end_ts)),
+            ("SELECT 1 FROM code_snapshots WHERE captured_ts >= ? AND captured_ts <= ? LIMIT 1", (start_ts, end_ts)),
+            ("SELECT 1 FROM shell_commands WHERE executed_ts >= ? AND executed_ts <= ? LIMIT 1", (start_ts, end_ts)),
+            ("SELECT 1 FROM screen_insights WHERE captured_ts >= ? AND captured_ts <= ? LIMIT 1", (start_ts, end_ts)),
+            ("SELECT 1 FROM notes WHERE created_ts >= ? AND created_ts <= ? LIMIT 1", (start_ts, end_ts)),
+        )
+        with self._lock:
+            for sql, params in queries:
+                if self._conn.execute(sql, params).fetchone() is not None:
+                    return True
+        return False
 
     def get_time_span(self, start_ts: float, end_ts: float) -> Tuple[Optional[float], Optional[float]]:
         with self._lock:
@@ -479,7 +540,24 @@ class Storage:
             normalized.append(item)
 
         with self._lock:
-            before = self._conn.total_changes
+            repo_paths = {str(c["repo_path"]) for c in normalized}
+            existing_keys: set[tuple[str, str]] = set()
+            for rp in repo_paths:
+                rows = self._conn.execute(
+                    "SELECT commit_hash FROM git_commits WHERE repo_path = ?",
+                    (rp,),
+                ).fetchall()
+                for r in rows:
+                    existing_keys.add((rp, str(r["commit_hash"])))
+
+            new_count = 0
+            seen_batch: set[tuple[str, str]] = set()
+            for item in normalized:
+                k = (str(item["repo_path"]), str(item["commit_hash"]))
+                if k not in existing_keys and k not in seen_batch:
+                    new_count += 1
+                seen_batch.add(k)
+
             self._conn.executemany(
                 """
                 INSERT INTO git_commits
@@ -494,7 +572,7 @@ class Storage:
                 normalized,
             )
             self._conn.commit()
-            return self._conn.total_changes - before
+            return new_count
 
     def get_known_git_commits(self, repo_path: str) -> Dict[str, bool]:
         """Return {commit_hash: has_diff_or_empty} for already-stored commits in a repo."""
@@ -599,6 +677,43 @@ class Storage:
             self._conn.commit()
             return len(normalized)
 
+    def insert_shell_commands_dedup(self, commands: List[Dict[str, Any]], window_sec: float = 90.0) -> int:
+        """Insert shell commands while deduplicating identical commands within +-window_sec."""
+        if not commands:
+            return 0
+        inserted = 0
+        with self._lock:
+            for c in commands:
+                cmd_text = str(c["command"])
+                ts = float(c["executed_ts"])
+                cwd = str(c.get("cwd") or "")
+                existing = self._conn.execute(
+                    """
+                    SELECT id, cwd FROM shell_commands
+                    WHERE command = ? AND executed_ts >= ? AND executed_ts <= ?
+                    ORDER BY executed_ts DESC
+                    LIMIT 1
+                    """,
+                    (cmd_text, ts - window_sec, ts + window_sec),
+                ).fetchone()
+                if existing is not None:
+                    if not existing["cwd"] and cwd:
+                        self._conn.execute(
+                            "UPDATE shell_commands SET cwd = ? WHERE id = ?",
+                            (cwd, existing["id"]),
+                        )
+                    continue
+                self._conn.execute(
+                    """
+                    INSERT INTO shell_commands (executed_ts, shell, command, category, cwd)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (ts, str(c["shell"]), cmd_text, str(c["category"]), cwd),
+                )
+                inserted += 1
+            self._conn.commit()
+        return inserted
+
     def get_shell_commands(self, start_ts: float, end_ts: float, limit: int = 120) -> List[ShellCommandRecord]:
         with self._lock:
             rows = self._conn.execute(
@@ -650,10 +765,55 @@ class Storage:
             ).fetchall()
         return [ScreenInsightRecord(**dict(r)) for r in rows]
 
+    def _remove_screenshot_if_managed(self, image_path: str) -> None:
+        if not image_path:
+            return
+        try:
+            target = Path(image_path).resolve()
+            managed_root = SCREENSHOT_DIR.resolve()
+            if (target == managed_root or managed_root in target.parents) and target.is_file():
+                target.unlink()
+        except OSError as exc:
+            _logger.warning("Failed to remove screenshot %s: %s", image_path, exc)
+
     def delete_screen_insight(self, insight_id: int) -> None:
         with self._lock:
+            row = self._conn.execute(
+                "SELECT image_path FROM screen_insights WHERE id = ?",
+                (insight_id,),
+            ).fetchone()
             self._conn.execute("DELETE FROM screen_insights WHERE id = ?", (insight_id,))
             self._conn.commit()
+        if row and row["image_path"]:
+            self._remove_screenshot_if_managed(str(row["image_path"]))
+
+    def prune_old_data(self, retention_days: int) -> Dict[str, int]:
+        """Delete raw telemetry older than retention_days while preserving reports and notes."""
+        if retention_days <= 0:
+            return {}
+        cutoff = time.time() - retention_days * 86400
+        counts: Dict[str, int] = {}
+        image_paths: List[str] = []
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT image_path FROM screen_insights WHERE captured_ts < ? AND image_path != ''",
+                (cutoff,),
+            ).fetchall()
+            image_paths = [str(r["image_path"]) for r in rows]
+
+            for table, ts_col in (
+                ("activities", "end_ts"),
+                ("code_snapshots", "captured_ts"),
+                ("shell_commands", "executed_ts"),
+                ("screen_insights", "captured_ts"),
+            ):
+                cur = self._conn.execute(f"DELETE FROM {table} WHERE {ts_col} < ?", (cutoff,))
+                counts[table] = max(0, int(cur.rowcount))
+            self._conn.commit()
+
+        for img_path in image_paths:
+            self._remove_screenshot_if_managed(img_path)
+        return counts
 
     # ---------- Reports ----------
 

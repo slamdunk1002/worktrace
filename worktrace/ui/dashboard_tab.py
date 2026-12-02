@@ -24,7 +24,7 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
-from ..collector import WindowSnapshot
+from ..collector import WindowSnapshot, is_wayland_session
 from ..storage import Storage
 from ..summarizer import format_duration, make_daily_period
 
@@ -118,7 +118,8 @@ class DashboardTab(QWidget):
     def __init__(self, storage: Storage, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.storage = storage
-        self._current_date = dt.date.today()
+        self._last_today = dt.date.today()
+        self._current_date = self._last_today
         self._chart_mode = "project"  # "project" | "app" | "category"
         self._last_pill_state: str | None = None
         self._build_ui()
@@ -301,7 +302,18 @@ class DashboardTab(QWidget):
         self.date_edit.setDate(QDate(new_date.year, new_date.month, new_date.day))
 
     def _go_today(self) -> None:
-        self.date_edit.setDate(QDate.currentDate())
+        today = dt.date.today()
+        self._last_today = today
+        self.date_edit.setDate(QDate(today.year, today.month, today.day))
+
+    def sync_date_if_midnight_passed(self) -> None:
+        """Advance selected date automatically after midnight when tracking 'today'."""
+        today = dt.date.today()
+        if today != self._last_today:
+            was_viewing_today = self._current_date == self._last_today
+            self._last_today = today
+            if was_viewing_today:
+                self.date_edit.setDate(QDate(today.year, today.month, today.day))
 
     def _on_date_changed(self, qdate: QDate) -> None:
         self._current_date = dt.date(qdate.year(), qdate.month(), qdate.day())
@@ -351,7 +363,12 @@ class DashboardTab(QWidget):
                 title = snapshot.window_title
                 if len(title) > 65:
                     title = title[:62] + "..."
-                self.live_window_label.setText(f"当前：[{snapshot.app_name}{ctx}]  {title}")
+                if not snapshot.app_class and is_wayland_session():
+                    self.live_window_label.setText(
+                        "当前为 Wayland 会话，X11 窗口采集受限（建议切换 Xorg 会话，或依赖 Git/终端/视觉采集）"
+                    )
+                else:
+                    self.live_window_label.setText(f"当前：[{snapshot.app_name}{ctx}]  {title}")
             else:
                 self.live_window_label.setText("后台正在监测活动窗口...")
 

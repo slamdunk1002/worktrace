@@ -6,12 +6,24 @@ import ctypes
 import os
 import re
 import subprocess
+import threading
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Optional, Tuple
 
 from .config import AppConfig
 from .storage import Storage
+
+
+def get_session_type() -> str:
+    """Return lowercase XDG_SESSION_TYPE (e.g. 'x11', 'wayland', or '')."""
+    return os.environ.get("XDG_SESSION_TYPE", "").strip().lower()
+
+
+def is_wayland_session() -> bool:
+    """Return True if running under a Wayland desktop session."""
+    return get_session_type() == "wayland"
 
 
 @dataclass
@@ -39,10 +51,14 @@ class _XScreenSaverInfo(ctypes.Structure):
 
 
 class IdleDetector:
-    """Queries X11 XScreenSaver idle time via libXss.so.1 without spawning subprocesses."""
+    """Queries X11 XScreenSaver idle time via libXss.so.1 using a persistent Display handle."""
 
     def __init__(self) -> None:
         self._available = False
+        self._lock = threading.Lock()
+        self._dpy: Optional[int] = None
+        self._root: int = 0
+        self._info = None
         try:
             self._x11 = ctypes.cdll.LoadLibrary("libX11.so.6")
             self._xss = ctypes.cdll.LoadLibrary("libXss.so.1")
@@ -62,26 +78,59 @@ class IdleDetector:
         except OSError:
             self._available = False
 
-    def get_idle_seconds(self) -> float:
+    def _ensure_display(self) -> bool:
         if not self._available or not os.environ.get("DISPLAY"):
-            return 0.0
-        dpy = self._x11.XOpenDisplay(None)
-        if not dpy:
-            return 0.0
-        info = None
-        try:
-            root = self._x11.XDefaultRootWindow(dpy)
+            return False
+        if not self._dpy:
+            dpy = self._x11.XOpenDisplay(None)
+            if not dpy:
+                return False
+            self._dpy = dpy
+            self._root = self._x11.XDefaultRootWindow(dpy)
+        if not self._info:
             info = self._xss.XScreenSaverAllocInfo()
             if not info:
+                return False
+            self._info = info
+        return True
+
+    def close(self) -> None:
+        with self._lock:
+            if self._info:
+                try:
+                    self._x11.XFree(self._info)
+                except Exception:
+                    pass
+                self._info = None
+            if self._dpy:
+                try:
+                    self._x11.XCloseDisplay(self._dpy)
+                except Exception:
+                    pass
+                self._dpy = None
+
+    def get_idle_seconds(self) -> float:
+        with self._lock:
+            if not self._ensure_display():
                 return 0.0
-            self._xss.XScreenSaverQueryInfo(dpy, root, info)
-            return float(info.contents.idle) / 1000.0
-        except Exception:
-            return 0.0
-        finally:
-            if info:
-                self._x11.XFree(info)
-            self._x11.XCloseDisplay(dpy)
+            try:
+                self._xss.XScreenSaverQueryInfo(self._dpy, self._root, self._info)
+                return float(self._info.contents.idle) / 1000.0
+            except Exception:
+                # Reset handle so next poll attempts a clean reconnect
+                if self._info:
+                    try:
+                        self._x11.XFree(self._info)
+                    except Exception:
+                        pass
+                    self._info = None
+                if self._dpy:
+                    try:
+                        self._x11.XCloseDisplay(self._dpy)
+                    except Exception:
+                        pass
+                    self._dpy = None
+                return 0.0
 
 
 APP_FRIENDLY_NAMES = {
@@ -242,7 +291,7 @@ def extract_window_context(app_name: str, app_class: str, window_title: str) -> 
             fname = parts[1].strip()
             return proj, fname
 
-    # 3. Terminals (e.g. "ted@ted: ~/ros2_ws/ros2_lcm_bridge")
+    # 3. Terminals (e.g. "user@host: ~/ros2_ws/ros2_lcm_bridge")
     if "terminal" in cls_low or "终端" in app_name or any(k in cls_low for k in ("kitty", "alacritty", "wezterm", "tilix", "konsole", "terminator")):
         m = _TERM_PATH_RE.search(title)
         if m:
@@ -250,7 +299,8 @@ def extract_window_context(app_name: str, app_class: str, window_title: str) -> 
             if path_str in ("~", "/"):
                 return "", ""
             folder = os.path.basename(path_str)
-            if folder and folder not in ("home", "ted"):
+            ignored_folders = {"home", Path.home().name, os.environ.get("USER", "")}
+            if folder and folder not in ignored_folders:
                 return folder, ""
 
     # 4. Browsers (detect GitHub/GitLab repo like "· owner/repo" or titles mentioning GitHub/GitLab)
@@ -308,8 +358,8 @@ def parse_xprop_output(output: str) -> Tuple[str, str, int]:
     return app_class, title, pid
 
 
-def get_active_window_x11() -> Optional[Tuple[str, str, int]]:
-    """Return (app_class, window_title, pid) for the active X11 window, or None."""
+def get_active_window_id_x11() -> Optional[int]:
+    """Return integer X11 window ID of _NET_ACTIVE_WINDOW, or None."""
     if not os.environ.get("DISPLAY"):
         return None
     try:
@@ -321,13 +371,25 @@ def get_active_window_x11() -> Optional[Tuple[str, str, int]]:
         )
     except Exception:
         return None
-
     m = re.search(r"0x[0-9a-fA-F]+", root_out)
     if not m:
         return None
-    wid = m.group(0)
-    if wid in ("0x0", "0x00"):
+    wid_hex = m.group(0)
+    if wid_hex in ("0x0", "0x00"):
         return None
+    try:
+        wid_int = int(wid_hex, 16)
+        return wid_int if wid_int > 0 else None
+    except ValueError:
+        return None
+
+
+def get_active_window_x11() -> Optional[Tuple[str, str, int]]:
+    """Return (app_class, window_title, pid) for the active X11 window, or None."""
+    wid_int = get_active_window_id_x11()
+    if wid_int is None:
+        return None
+    wid = hex(wid_int)
 
     try:
         props_out = subprocess.check_output(
@@ -362,13 +424,40 @@ class ActivityRecorder:
         self._active_row_id: Optional[int] = None
         self._active_key: Optional[Tuple[str, str]] = None
         self._active_start_ts: float = 0.0
+        self._active_end_ts: float = 0.0
         self._last_poll_ts: float = 0.0
         self.last_snapshot: Optional[WindowSnapshot] = None
+
+    def close(self) -> None:
+        self.idle_detector.close()
+
+    def _finalize_short_active_session(self) -> None:
+        """Delete transient window switches shorter than min_session_sec when leaving them."""
+        if self._active_row_id is None:
+            return
+        min_sec = max(0, int(self.config.min_session_sec))
+        if min_sec > 0 and (self._active_end_ts - self._active_start_ts) < min_sec:
+            self.storage.delete_activity(self._active_row_id)
+
+    def _rollback_idle_from_active_session(self, ts: float, idle_sec: float) -> None:
+        """Trim away idle time accumulated before idle_threshold_sec was reached."""
+        if self._active_row_id is None or idle_sec <= 0:
+            return
+        real_end = max(self._active_start_ts, ts - idle_sec)
+        if real_end >= self._active_end_ts:
+            return
+        new_dur = real_end - self._active_start_ts
+        min_sec = max(0, int(self.config.min_session_sec))
+        if min_sec > 0 and new_dur < min_sec:
+            self.storage.delete_activity(self._active_row_id)
+        else:
+            self.storage.update_activity_end(self._active_row_id, real_end, new_dur)
 
     def reset_session(self) -> None:
         self._active_row_id = None
         self._active_key = None
         self._active_start_ts = 0.0
+        self._active_end_ts = 0.0
 
     def _is_ignored(self, app_class: str, app_name: str, window_title: str) -> bool:
         app_low = f"{app_class} {app_name}".lower()
@@ -389,6 +478,7 @@ class ActivityRecorder:
         idle_sec = self.idle_detector.get_idle_seconds()
 
         if idle_sec >= self.config.idle_threshold_sec:
+            self._rollback_idle_from_active_session(ts, idle_sec)
             self.reset_session()
             snap = WindowSnapshot(
                 app_name="空闲离开",
@@ -404,6 +494,7 @@ class ActivityRecorder:
 
         win = get_active_window_x11()
         if not win:
+            self._finalize_short_active_session()
             self.reset_session()
             snap = WindowSnapshot(
                 app_name="桌面/无焦点",
@@ -421,6 +512,7 @@ class ActivityRecorder:
         app_name, category = classify_app(app_class, title)
 
         if self._is_ignored(app_class, app_name, title):
+            self._finalize_short_active_session()
             self.reset_session()
             snap = WindowSnapshot(
                 app_name=app_name,
@@ -453,13 +545,16 @@ class ActivityRecorder:
 
         key = (app_name, title)
         if delta > max_gap or delta < 0:
+            self._finalize_short_active_session()
             self.reset_session()
             delta = float(self.config.poll_interval_sec)
 
         if self._active_row_id is not None and self._active_key == key:
             duration = max(delta, ts - self._active_start_ts)
             self.storage.update_activity_end(self._active_row_id, ts, duration)
+            self._active_end_ts = ts
         else:
+            self._finalize_short_active_session()
             start_ts = max(0.0, ts - min(delta, float(self.config.poll_interval_sec)))
             duration = max(1.0, ts - start_ts)
             self._active_row_id = self.storage.insert_activity(
@@ -476,6 +571,7 @@ class ActivityRecorder:
             )
             self._active_key = key
             self._active_start_ts = start_ts
+            self._active_end_ts = ts
 
         self._last_poll_ts = ts
         self.last_snapshot = snap

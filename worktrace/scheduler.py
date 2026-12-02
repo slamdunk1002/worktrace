@@ -6,20 +6,21 @@ import datetime as dt
 from typing import List, Tuple
 
 from .config import AppConfig
+from .logging_utils import get_logger
 from .storage import Storage
 from .summarizer import (
     PeriodSpec,
-    collect_period_data,
     generate_summary,
     make_daily_period,
     make_monthly_period,
     make_weekly_period,
 )
 
+_logger = get_logger(__name__)
+
 
 def _has_period_data(storage: Storage, period: PeriodSpec) -> bool:
-    data = collect_period_data(storage, period)
-    return data["total_sec"] >= 60 or bool(data["commits"]) or bool(data["notes"])
+    return storage.has_period_data(period.start_ts, period.end_ts)
 
 
 def auto_generate_missing_reports(
@@ -59,8 +60,9 @@ def auto_generate_missing_reports(
             continue
         try:
             md, gen = generate_summary(storage, config, period, use_llm=config.llm_enabled)
-        except Exception:
+        except Exception as exc:
             # Fallback to local report so scheduled summaries never silently fail
+            _logger.warning("Auto report LLM generation failed for %s (%s); falling back to local template", period.period_key, exc)
             md, gen = generate_summary(storage, config, period, use_llm=False)
 
         storage.save_report(

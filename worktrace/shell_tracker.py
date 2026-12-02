@@ -10,8 +10,12 @@ from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
 
 from .config import AppConfig, DATA_DIR
+from .logging_utils import get_logger
+from .privacy import SECRET_PATTERNS, is_sensitive_text
 from .storage import Storage
 
+_logger = get_logger(__name__)
+_EVENTS_ROTATE_BYTES = 512 * 1024
 
 SHELL_EVENTS_FILE = DATA_DIR / "shell_events.tsv"
 HOOK_START_MARK = "# >>> WorkTrace Shell Hook >>>"
@@ -20,10 +24,11 @@ HOOK_END_MARK = "# <<< WorkTrace Shell Hook <<<"
 BASH_HOOK_SNIPPET = f"""{HOOK_START_MARK}
 __worktrace_log_cmd() {{
   local _wt_last
-  _wt_last=$(HISTTIMEFORMAT='' history 1 2>/dev/null | sed 's/^[ ]*[0-9]\\+[ ]*//')
+  _wt_last=$(HISTTIMEFORMAT='' history 1 2>/dev/null | sed 's/^[ ]*[0-9]\\+[ ]*//' | tr '\\t\\r\\n' '   ')
   if [ -n "$_wt_last" ] && [ "$_wt_last" != "${{__WT_LAST_CMD:-}}" ]; then
     __WT_LAST_CMD="$_wt_last"
     mkdir -p "$HOME/.local/share/worktrace" 2>/dev/null
+    chmod 700 "$HOME/.local/share/worktrace" 2>/dev/null || true
     printf '%s\\t%s\\t%s\\n' "$(date +%s)" "$PWD" "$_wt_last" >> "$HOME/.local/share/worktrace/shell_events.tsv"
   fi
 }}
@@ -36,8 +41,11 @@ esac
 
 ZSH_HOOK_SNIPPET = f"""{HOOK_START_MARK}
 __worktrace_preexec() {{
+  local _wt_cmd
+  _wt_cmd=$(printf '%s' "$1" | tr '\\t\\r\\n' '   ')
   mkdir -p "$HOME/.local/share/worktrace" 2>/dev/null
-  printf '%s\\t%s\\t%s\\n' "$(date +%s)" "$PWD" "$1" >> "$HOME/.local/share/worktrace/shell_events.tsv"
+  chmod 700 "$HOME/.local/share/worktrace" 2>/dev/null || true
+  printf '%s\\t%s\\t%s\\n' "$(date +%s)" "$PWD" "$_wt_cmd" >> "$HOME/.local/share/worktrace/shell_events.tsv"
 }}
 autoload -Uz add-zsh-hook 2>/dev/null && add-zsh-hook preexec __worktrace_preexec
 {HOOK_END_MARK}
@@ -67,13 +75,6 @@ PROC_SKIP_SUBSTRINGS = (
     "wc ",
 )
 
-SECRET_PATTERNS = [
-    re.compile(r"(?:api[_-]?key|token|secret|password|passwd|pwd)\s*=", re.IGNORECASE),
-    re.compile(r"\b(?:sk-[A-Za-z0-9]{16,}|ghp_[A-Za-z0-9]{16,}|gho_[A-Za-z0-9]{16,}|AIza[A-Za-z0-9_-]{20,})"),
-    re.compile(r"Authorization:\s*Bearer\s+\S+", re.IGNORECASE),
-    re.compile(r"\b(?:sshpass|passwd|chpasswd)\b", re.IGNORECASE),
-]
-
 COMMAND_CATEGORIES: List[Tuple[str, Tuple[str, ...]]] = [
     ("编译构建", ("colcon", "cmake", "make", "ninja", "cargo", "mvn", "gradle", "gcc", "g++", "clang", "go build", "npm run build", "yarn build")),
     ("运行调试", ("python", "python3", "pytest", "unittest", "ros2", "rviz", "gazebo", "isaac", "torchrun", "accelerate", "nvidia-smi", "gdb", "valgrind", "node", "npm run", "npm test", "go test", "go run")),
@@ -87,7 +88,7 @@ _BASH_TS_RE = re.compile(r"^#(\d{9,11})$")
 
 
 def is_sensitive_command(cmd: str) -> bool:
-    return any(pat.search(cmd) for pat in SECRET_PATTERNS)
+    return is_sensitive_text(cmd)
 
 
 def is_noise_command(cmd: str) -> bool:
@@ -210,17 +211,20 @@ def parse_history_lines(
     return records
 
 
-def _sync_realtime_events(storage: Storage, events_file: Path = SHELL_EVENTS_FILE) -> int:
-    """Ingest real-time hook events written to ~/.local/share/worktrace/shell_events.tsv."""
+def _sync_realtime_events(
+    storage: Storage,
+    events_file: Path = SHELL_EVENTS_FILE,
+    rotate_bytes: int = _EVENTS_ROTATE_BYTES,
+) -> int:
+    """Ingest complete lines from shell_events.tsv via incremental seek, then rotate when large."""
     if not events_file.is_file():
         return 0
     state_key = f"shell_events_bytes:{events_file}"
     try:
-        raw = events_file.read_bytes()
+        size = events_file.stat().st_size
     except OSError:
         return 0
 
-    size = len(raw)
     prev_str = storage.get_state(state_key, "0")
     try:
         prev_off = int(prev_str)
@@ -232,8 +236,21 @@ def _sync_realtime_events(storage: Storage, events_file: Path = SHELL_EVENTS_FIL
     if size == prev_off:
         return 0
 
-    chunk = raw[prev_off:].decode("utf-8", errors="ignore")
-    storage.set_state(state_key, str(size))
+    try:
+        with events_file.open("rb") as f:
+            f.seek(prev_off)
+            data = f.read()
+    except OSError as exc:
+        _logger.warning("Failed reading %s: %s", events_file, exc)
+        return 0
+
+    last_nl = data.rfind(b"\n")
+    if last_nl < 0:
+        return 0
+
+    complete_bytes = data[: last_nl + 1]
+    new_off = prev_off + len(complete_bytes)
+    chunk = complete_bytes.decode("utf-8", errors="ignore")
 
     rows: List[Dict[str, object]] = []
     now = time.time()
@@ -257,7 +274,21 @@ def _sync_realtime_events(storage: Storage, events_file: Path = SHELL_EVENTS_FIL
                 "cwd": cwd[:200],
             }
         )
-    return storage.insert_shell_commands(rows) if rows else 0
+
+    added = storage.insert_shell_commands_dedup(rows) if rows else 0
+    storage.set_state(state_key, str(new_off))
+
+    # Truncate file once all bytes have been safely ingested and file exceeds threshold
+    if rotate_bytes > 0 and new_off >= rotate_bytes:
+        try:
+            if events_file.stat().st_size == new_off:
+                with events_file.open("r+b") as f:
+                    f.truncate(0)
+                storage.set_state(state_key, "0")
+        except OSError as exc:
+            _logger.debug("Failed rotating %s: %s", events_file, exc)
+
+    return added
 
 
 def _extract_new_lines_by_tail_anchor(all_lines: List[str], anchor_lines: List[str]) -> List[str]:
@@ -323,10 +354,10 @@ def _sync_history_files(
         if not new_lines:
             continue
 
-        storage.set_state(anchor_key, json.dumps(lines[-5:], ensure_ascii=False))
         parsed = parse_history_lines(new_lines, shell=shell, fallback_ts=now)
         if parsed:
-            total_added += storage.insert_shell_commands(parsed)
+            total_added += storage.insert_shell_commands_dedup(parsed)
+        storage.set_state(anchor_key, json.dumps(lines[-5:], ensure_ascii=False))
 
     return total_added
 
@@ -472,8 +503,9 @@ def scan_active_shell_processes(storage: Storage) -> int:
 
     if new_rows:
         # Keep only the newest 300 seen process keys
+        added = storage.insert_shell_commands_dedup(new_rows)
         storage.set_state("shell_proc_seen", json.dumps(seen_list[-300:]))
-        return storage.insert_shell_commands(new_rows)
+        return added
     return 0
 
 

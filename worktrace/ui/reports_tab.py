@@ -30,6 +30,7 @@ from PyQt5.QtWidgets import (
 
 from ..config import AppConfig
 from ..git_scanner import sync_git_commits
+from ..logging_utils import get_logger
 from ..shell_tracker import sync_shell_history
 from ..storage import ReportRecord, Storage
 from ..summarizer import (
@@ -39,6 +40,8 @@ from ..summarizer import (
     make_monthly_period,
     make_weekly_period,
 )
+
+_logger = get_logger(__name__)
 
 
 class SummaryWorker(QThread):
@@ -68,13 +71,13 @@ class SummaryWorker(QThread):
                     age_days = int(max(0.0, time.time() - self.period.start_ts) // 86400) + 2
                     lookback_days = min(90, max(3, age_days))
                     sync_git_commits(self.storage, self.config, lookback_days=lookback_days)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    _logger.warning("Pre-summary git sync failed: %s", exc)
             if self.config.shell_history_enabled:
                 try:
                     sync_shell_history(self.storage, self.config)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    _logger.warning("Pre-summary shell sync failed: %s", exc)
 
             if self.use_llm:
                 self.status_changed.emit("数据同步完成，正在等待大模型生成工作总结...")
@@ -94,6 +97,8 @@ class ReportsTab(QWidget):
         self._worker: Optional[SummaryWorker] = None
         self._current_report: Optional[ReportRecord] = None
         self._current_period: Optional[PeriodSpec] = None
+        self._editor_dirty = False
+        self._loading_editor = False
         self._build_ui()
         self.refresh_history()
         self._load_selected_period_if_exists()
@@ -212,6 +217,7 @@ class ReportsTab(QWidget):
         self.preview.setStyleSheet("QTextBrowser { padding: 10px; font-size: 13px; }")
         self.editor = QPlainTextEdit()
         self.editor.setStyleSheet("QPlainTextEdit { font-family: monospace; font-size: 13px; padding: 10px; }")
+        self.editor.textChanged.connect(self._on_editor_text_changed)
         self.view_stack.addWidget(self.preview)
         self.view_stack.addWidget(self.editor)
         r_lay.addWidget(self.view_stack, 1)
@@ -231,7 +237,34 @@ class ReportsTab(QWidget):
             return make_weekly_period(d)
         return make_monthly_period(d.year, d.month)
 
+    def _on_editor_text_changed(self) -> None:
+        if not self._loading_editor:
+            self._editor_dirty = True
+
+    def _confirm_discard_unsaved_edits(self) -> bool:
+        if not self._editor_dirty:
+            return True
+        reply = QMessageBox.question(
+            self,
+            "未保存的修改",
+            "当前工作总结源码有尚未保存的手动编辑，切换后将丢失修改，是否继续？",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        return reply == QMessageBox.Yes
+
     def _on_period_selector_changed(self) -> None:
+        if not self._confirm_discard_unsaved_edits():
+            if self._current_period is not None:
+                type_idx = {"daily": 0, "weekly": 1, "monthly": 2}.get(self._current_period.period_type, 0)
+                d = self._current_period.start_dt.date()
+                self.period_combo.blockSignals(True)
+                self.date_edit.blockSignals(True)
+                self.period_combo.setCurrentIndex(type_idx)
+                self.date_edit.setDate(QDate(d.year, d.month, d.day))
+                self.period_combo.blockSignals(False)
+                self.date_edit.blockSignals(False)
+            return
         self._load_selected_period_if_exists()
 
     def _load_selected_period_if_exists(self) -> None:
@@ -254,43 +287,49 @@ class ReportsTab(QWidget):
                 "- **屏幕视觉工作流理解（如已开启）与手动笔记**\n"
             )
             self.preview.setMarkdown(placeholder)
+            self._loading_editor = True
             self.editor.setPlainText("")
+            self._loading_editor = False
+            self._editor_dirty = False
 
     def generate_today_daily(self) -> None:
         self.period_combo.setCurrentIndex(0)
         self.date_edit.setDate(QDate.currentDate())
         self.trigger_generate()
 
-    def trigger_generate(self) -> None:
+    def trigger_generate(self, force_use_llm: Optional[bool] = None) -> None:
         if self._worker and self._worker.isRunning():
             return
         period = self._selected_period()
         self._current_period = period
 
-        mode_idx = self.mode_combo.currentIndex()
-        if mode_idx == 0:
-            use_llm = bool(
-                self.config.llm_enabled
-                and self.config.llm_base_url.strip()
-                and self.config.llm_model.strip()
-            )
-        elif mode_idx == 1:
-            if not self.config.llm_base_url.strip() or not self.config.llm_model.strip():
-                QMessageBox.warning(
-                    self,
-                    "未配置大模型",
-                    "请先在「偏好设置」页面配置大模型 API Base URL、Key 和模型名称，或切换为「本地统计模板」。",
-                )
-                return
-            use_llm = True
+        if force_use_llm is not None:
+            use_llm = force_use_llm
         else:
-            use_llm = False
+            mode_idx = self.mode_combo.currentIndex()
+            if mode_idx == 0:
+                use_llm = bool(
+                    self.config.llm_enabled
+                    and self.config.llm_base_url.strip()
+                    and self.config.llm_model.strip()
+                )
+            elif mode_idx == 1:
+                if not self.config.llm_base_url.strip() or not self.config.llm_model.strip():
+                    QMessageBox.warning(
+                        self,
+                        "未配置大模型",
+                        "请先在「偏好设置」页面配置大模型 API Base URL、Key 和模型名称，或切换为「本地统计模板」。",
+                    )
+                    return
+                use_llm = True
+            else:
+                use_llm = False
 
         self.generate_btn.setEnabled(False)
         self.generate_btn.setText("⏳ 正在同步代码并生成..." if use_llm else "⏳ 同步统计中...")
         self.report_meta_lbl.setText("正在扫描最新代码 Diff、终端命令并生成工作总结...")
 
-        self._worker = SummaryWorker(self.storage, self.config, period, use_llm=use_llm)
+        self._worker = SummaryWorker(self.storage, self.config.clone(), period, use_llm=use_llm)
         self._worker.status_changed.connect(self.report_meta_lbl.setText)
         self._worker.finished_ok.connect(self._on_generate_ok)
         self._worker.failed.connect(self._on_generate_failed)
@@ -326,8 +365,7 @@ class ReportsTab(QWidget):
             QMessageBox.Yes,
         )
         if reply == QMessageBox.Yes:
-            self.mode_combo.setCurrentIndex(2)
-            self.trigger_generate()
+            self.trigger_generate(force_use_llm=False)
 
     def _display_report(self, rec: ReportRecord) -> None:
         self._current_report = rec
@@ -336,7 +374,10 @@ class ReportsTab(QWidget):
         upd = dt.datetime.fromtimestamp(rec.updated_ts).strftime("%Y-%m-%d %H:%M")
         self.report_meta_lbl.setText(f"来源：{gen_cn}  ·  更新于 {upd}")
         self.preview.setMarkdown(rec.content_md)
+        self._loading_editor = True
         self.editor.setPlainText(rec.content_md)
+        self._loading_editor = False
+        self._editor_dirty = False
 
     def refresh_history(self) -> None:
         selected_key = None
@@ -366,6 +407,8 @@ class ReportsTab(QWidget):
             self.history_list.setUpdatesEnabled(True)
 
     def _on_history_clicked(self, item: QListWidgetItem) -> None:
+        if not self._confirm_discard_unsaved_edits():
+            return
         ptype, pkey = item.data(Qt.UserRole)
         rec = self.storage.get_report(ptype, pkey)
         if rec:

@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
 from .config import AppConfig
+from .privacy import redact_secrets
 from .storage import (
     CodeSnapshotRecord,
     GitCommitRecord,
@@ -108,19 +109,19 @@ def collect_period_data(storage: Storage, period: PeriodSpec) -> Dict[str, Any]:
     shell_commands = storage.get_shell_commands(s_ts, e_ts, limit=120)
     screen_insights = storage.get_screen_insights(s_ts, e_ts, limit=80)
 
+    daily_map = storage.get_daily_active_seconds(s_ts, e_ts)
     daily_stats: List[Dict[str, Any]] = []
     cur = period.start_dt.date()
     end_d = period.end_dt.date()
     active_days = 0
     while cur <= end_d:
-        ds = dt.datetime.combine(cur, dt.time.min).timestamp()
-        de = dt.datetime.combine(cur, dt.time.max).timestamp()
-        d_sec = storage.get_total_active_seconds(ds, de)
+        date_str = cur.strftime("%Y-%m-%d")
+        d_sec = float(daily_map.get(date_str, 0.0))
         if d_sec >= 60:
             active_days += 1
         daily_stats.append(
             {
-                "date": cur.strftime("%Y-%m-%d"),
+                "date": date_str,
                 "weekday": ["周一", "周二", "周三", "周四", "周五", "周六", "周日"][cur.weekday()],
                 "total_sec": d_sec,
             }
@@ -328,6 +329,27 @@ def generate_local_markdown(data: Dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _truncate_section(lines: List[str], budget: int) -> str:
+    """Join lines within a per-section character budget without truncating unrelated sections."""
+    if not lines:
+        return ""
+    out: List[str] = []
+    used = 0
+    truncated = False
+    for line in lines:
+        add_len = len(line) + (1 if out else 0)
+        if used + add_len > budget:
+            truncated = True
+            break
+        out.append(line)
+        used += add_len
+    if not out:
+        return lines[0][: max(0, budget - 20)] + "\n...(该部分内容过长已截断)"
+    if truncated:
+        out.append("...(该部分其余条目已省略以控制上下文长度)")
+    return "\n".join(out)
+
+
 def _build_llm_prompt(data: Dict[str, Any], custom_prompt: str = "") -> Tuple[str, str]:
     period: PeriodSpec = data["period"]
     period_cn = {"daily": "日报", "weekly": "周报", "monthly": "月报"}[period.period_type]
@@ -351,66 +373,74 @@ def _build_llm_prompt(data: Dict[str, Any], custom_prompt: str = "") -> Tuple[st
     if custom_prompt.strip():
         system_msg += f"\n用户附加要求：{custom_prompt.strip()}"
 
-    ctx_lines = [
+    sections: List[str] = []
+
+    header_lines = [
         f"报告标题：{period.title}",
         f"总活跃时长：{format_duration(data['total_sec'])}（活跃天数：{data['active_days']} 天）",
     ]
     if data["categories"]:
         cats = ", ".join(f"{c['category']} {format_duration(c['total_sec'])}" for c in data["categories"])
-        ctx_lines.append(f"分类时长：{cats}")
+        header_lines.append(f"分类时长：{cats}")
+    sections.append(_truncate_section(header_lines, 600))
 
     # 1. Manual notes (highest authority)
     if data["notes"]:
-        ctx_lines.append("\n【用户手动工作笔记】")
+        note_lines = ["【用户手动工作笔记】"]
         for n in reversed(data["notes"]):
             t_str = dt.datetime.fromtimestamp(n.created_ts).strftime("%m-%d %H:%M")
-            ctx_lines.append(f"- [{n.tag}] ({t_str}) {n.content}")
+            note_lines.append(f"- [{n.tag}] ({t_str}) {n.content}")
+        sections.append(_truncate_section(note_lines, 1500))
 
     # 2. Vision insights (semantic ground truth of screen content)
     if data["screen_insights"]:
-        ctx_lines.append("\n【屏幕视觉理解记录（AI看屏提取的具体活动）】")
+        vis_lines = ["【屏幕视觉理解记录（AI看屏提取的具体活动）】"]
         for ins in reversed(data["screen_insights"][:30]):
             t_str = dt.datetime.fromtimestamp(ins.captured_ts).strftime("%m-%d %H:%M")
             proj = f"/{ins.project_name}" if ins.project_name else ""
-            ctx_lines.append(f"- ({t_str}) [{ins.app_name}{proj}] {ins.summary}")
+            vis_lines.append(f"- ({t_str}) [{ins.app_name}{proj}] {ins.summary}")
+        sections.append(_truncate_section(vis_lines, 1800))
 
     # 3. Git commits with concrete files & diff hunks
     if data["commits"]:
-        ctx_lines.append("\n【Git 代码提交及改动详情】")
+        commit_lines = ["【Git 代码提交及改动详情】"]
         for c in data["commits"][:25]:
             t_str = dt.datetime.fromtimestamp(c.committed_ts).strftime("%m-%d %H:%M")
-            ctx_lines.append(
+            commit_lines.append(
                 f"- 仓库 {c.repo_name} ({t_str}) 提交「{c.message}」 (+{c.insertions}/-{c.deletions})"
             )
             if c.changed_files:
-                ctx_lines.append(f"  涉及文件: {c.changed_files}")
+                commit_lines.append(f"  涉及文件: {c.changed_files}")
             if c.diff_summary:
                 snippet = c.diff_summary[:650].replace("\n", "\n  ")
-                ctx_lines.append(f"  代码改动摘要:\n  {snippet}")
+                commit_lines.append(f"  代码改动摘要:\n  {snippet}")
+        sections.append(_truncate_section(commit_lines, 3200))
 
     # 4. Uncommitted working-tree snapshots
     latest_snaps = _latest_snapshots_by_repo(data["code_snapshots"])
     if latest_snaps:
-        ctx_lines.append("\n【未提交的工作区代码改动快照（正在编写/修改的代码）】")
+        snap_lines = ["【未提交的工作区代码改动快照（正在编写/修改的代码）】"]
         for snap in latest_snaps.values():
-            ctx_lines.append(
+            snap_lines.append(
                 f"- 仓库 {snap.repo_name} (分支 {snap.branch}, +{snap.insertions}/-{snap.deletions}) 文件: {snap.changed_files}"
             )
             if snap.diff_summary:
                 snippet = snap.diff_summary[:900].replace("\n", "\n  ")
-                ctx_lines.append(f"  未提交 Diff 摘要:\n  {snippet}")
+                snap_lines.append(f"  未提交 Diff 摘要:\n  {snippet}")
+        sections.append(_truncate_section(snap_lines, 2000))
 
     # 5. IDE / Editor Projects & Files
     if data["project_files"]:
-        ctx_lines.append("\n【IDE/编辑器中打开和编辑的项目与文件】")
+        pf_lines = ["【IDE/编辑器中打开和编辑的项目与文件】"]
         for pf in data["project_files"][:25]:
-            ctx_lines.append(
+            pf_lines.append(
                 f"- 项目={pf['project_name'] or '未知'} | 文件={pf['file_name'] or '无'} | 软件={pf['app_name']} | 耗时={format_duration(pf['total_sec'])}"
             )
+        sections.append(_truncate_section(pf_lines, 1200))
 
     # 6. Terminal commands
     if data["shell_commands"]:
-        ctx_lines.append("\n【终端执行的构建/测试/运行命令】")
+        cmd_lines = ["【终端执行的构建/测试/运行命令】"]
         seen: set[str] = set()
         count = 0
         for sc in data["shell_commands"]:
@@ -418,22 +448,21 @@ def _build_llm_prompt(data: Dict[str, Any], custom_prompt: str = "") -> Tuple[st
                 continue
             seen.add(sc.command)
             cwd_note = f" (in {sc.cwd})" if sc.cwd else ""
-            ctx_lines.append(f"- [{sc.category}] {sc.command}{cwd_note}")
+            cmd_lines.append(f"- [{sc.category}] {sc.command}{cwd_note}")
             count += 1
             if count >= 25:
                 break
+        sections.append(_truncate_section(cmd_lines, 1000))
 
     # 7. Browser / other top windows (for research / docs / communication context)
     non_ide_windows = [w for w in data["windows"] if not w.get("file_name")][:15]
     if non_ide_windows:
-        ctx_lines.append("\n【浏览器调研 / 文档 / 其他高频窗口】")
+        win_lines = ["【浏览器调研 / 文档 / 其他高频窗口】"]
         for w in non_ide_windows:
-            ctx_lines.append(f"- [{w['app_name']}] {w['window_title']} ({format_duration(w['total_sec'])})")
+            win_lines.append(f"- [{w['app_name']}] {w['window_title']} ({format_duration(w['total_sec'])})")
+        sections.append(_truncate_section(win_lines, 700))
 
-    user_msg = "\n".join(ctx_lines)
-    # Keep prompt within safe token budget (~12k chars) so large repos don't overflow or timeout
-    if len(user_msg) > 12000:
-        user_msg = user_msg[:11900] + "\n...(部分较早代码 Diff 已省略以控制上下文长度)"
+    user_msg = redact_secrets("\n\n".join(s for s in sections if s))
     return system_msg, user_msg
 
 
@@ -463,6 +492,32 @@ def build_url_opener(proxy: str = "") -> urllib.request.OpenerDirector:
             urllib.request.ProxyHandler({"http": proxy, "https": proxy})
         )
     return urllib.request.build_opener()
+
+
+def extract_chat_content(parsed: Dict[str, Any], raw: str, label: str = "API") -> str:
+    """Safely extract text content from an OpenAI-compatible chat completion JSON response."""
+    choices = parsed.get("choices") or []
+    if not choices:
+        raise RuntimeError(f"{label} 返回内容异常: {raw[:240]}")
+    message = choices[0].get("message") or {}
+    raw_content = message.get("content")
+    if isinstance(raw_content, list):
+        parts: List[str] = []
+        for item in raw_content:
+            if isinstance(item, dict) and item.get("text"):
+                parts.append(str(item["text"]))
+            elif isinstance(item, str):
+                parts.append(item)
+        content = "\n".join(parts).strip()
+    elif isinstance(raw_content, str):
+        content = raw_content.strip()
+    elif raw_content is None:
+        content = ""
+    else:
+        content = str(raw_content).strip()
+    if not content:
+        raise RuntimeError(f"{label} 返回了空内容")
+    return content
 
 
 def call_llm_chat(
@@ -521,13 +576,7 @@ def call_llm_chat(
     except json.JSONDecodeError as e:
         raise RuntimeError(f"API 返回了非 JSON 内容 ({url}): {raw[:200]}") from e
 
-    choices = parsed.get("choices") or []
-    if not choices:
-        raise RuntimeError(f"API 返回内容异常: {raw[:240]}")
-    content = choices[0].get("message", {}).get("content", "").strip()
-    if not content:
-        raise RuntimeError("API 返回了空内容")
-    return content
+    return extract_chat_content(parsed, raw, label="API")
 
 
 def generate_summary(

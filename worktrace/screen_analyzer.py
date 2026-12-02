@@ -15,8 +15,10 @@ from PIL import Image
 
 from .collector import WindowSnapshot
 from .config import AppConfig, SCREENSHOT_DIR
+from .logging_utils import ensure_secure_dir
+from .privacy import redact_secrets
 from .storage import Storage
-from .summarizer import build_url_opener, normalize_chat_url
+from .summarizer import build_url_opener, extract_chat_content, normalize_chat_url
 
 
 def compress_and_fingerprint(raw_png_bytes: bytes, max_width: int = 1280) -> Tuple[bytes, bytes]:
@@ -65,7 +67,8 @@ def call_vision_llm(
         raise ValueError("未配置视觉模型名称")
 
     b64 = base64.b64encode(jpeg_bytes).decode("ascii")
-    ctx_parts = [f"应用：{app_name}", f"窗口标题：{window_title}"]
+    safe_title = redact_secrets(window_title)
+    ctx_parts = [f"应用：{app_name}", f"窗口标题：{safe_title}"]
     if project_name:
         ctx_parts.append(f"项目：{project_name}")
     if file_name:
@@ -118,14 +121,11 @@ def call_vision_llm(
     except urllib.error.URLError as e:
         raise RuntimeError(f"无法连接视觉模型服务: {e.reason}") from e
 
-    parsed = json.loads(raw)
-    choices = parsed.get("choices") or []
-    if not choices:
-        raise RuntimeError(f"视觉模型返回异常: {raw[:200]}")
-    content = choices[0].get("message", {}).get("content", "").strip()
-    if not content:
-        raise RuntimeError("视觉模型返回空内容")
-    return content
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError as e:
+        raise RuntimeError(f"视觉模型返回了非 JSON 内容: {raw[:200]}") from e
+    return extract_chat_content(parsed, raw, label="视觉模型")
 
 
 class ScreenAnalyzer:
@@ -165,7 +165,7 @@ class ScreenAnalyzer:
         image_path_str = ""
         saved_path: Optional[Path] = None
         if not self.config.vision_delete_after_analysis:
-            SCREENSHOT_DIR.mkdir(parents=True, exist_ok=True)
+            ensure_secure_dir(SCREENSHOT_DIR)
             saved_path = SCREENSHOT_DIR / f"shot_{int(time.time())}.jpg"
             saved_path.write_bytes(jpeg_bytes)
             image_path_str = str(saved_path)

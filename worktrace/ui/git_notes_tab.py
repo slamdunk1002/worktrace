@@ -42,15 +42,38 @@ from ..storage import Storage
 class GitSyncWorker(QThread):
     done = pyqtSignal(dict)
 
-    def __init__(self, storage: Storage, config: AppConfig, lookback_days: int = 35) -> None:
+    def __init__(self, storage: Storage, config: AppConfig, lookback_days: int = 35, force_rediscover: bool = True) -> None:
         super().__init__()
         self.storage = storage
         self.config = config
         self.lookback_days = lookback_days
+        self.force_rediscover = force_rediscover
 
     def run(self) -> None:
-        res = sync_git_commits(self.storage, self.config, lookback_days=self.lookback_days)
+        res = sync_git_commits(
+            self.storage,
+            self.config,
+            lookback_days=self.lookback_days,
+            force_rediscover=self.force_rediscover,
+        )
         self.done.emit(res)
+
+
+class ShellSyncWorker(QThread):
+    done = pyqtSignal(str, int)  # mode ('import' | 'sync'), added_count
+
+    def __init__(self, storage: Storage, config: AppConfig, mode: str = "sync") -> None:
+        super().__init__()
+        self.storage = storage
+        self.config = config
+        self.mode = mode
+
+    def run(self) -> None:
+        if self.mode == "import":
+            added = import_recent_history(self.storage, limit=50)
+        else:
+            added = sync_shell_history(self.storage, self.config)
+        self.done.emit(self.mode, added)
 
 
 class GitNotesTab(QWidget):
@@ -62,6 +85,7 @@ class GitNotesTab(QWidget):
         self.storage = storage
         self.config = config
         self._git_worker: Optional[GitSyncWorker] = None
+        self._shell_worker: Optional[ShellSyncWorker] = None
         self._build_ui()
         self.refresh_all()
 
@@ -203,17 +227,17 @@ class GitNotesTab(QWidget):
         self.shell_range.addItems(["最近 7 天", "最近 30 天", "最近 90 天"])
         self.shell_range.currentIndexChanged.connect(self.refresh_shell)
 
-        import_btn = QPushButton("📥 导入最近 50 条历史")
-        import_btn.clicked.connect(self._import_recent_shell)
+        self.import_shell_btn = QPushButton("📥 导入最近 50 条历史")
+        self.import_shell_btn.clicked.connect(self._import_recent_shell)
 
-        sync_cmd_btn = QPushButton("🔄 立即同步终端历史")
-        sync_cmd_btn.setObjectName("PrimaryButton")
-        sync_cmd_btn.clicked.connect(self._sync_shell_now)
+        self.sync_shell_btn = QPushButton("🔄 立即同步终端历史")
+        self.sync_shell_btn.setObjectName("PrimaryButton")
+        self.sync_shell_btn.clicked.connect(self._sync_shell_now)
 
         bar.addWidget(self.shell_status_lbl, 1)
         bar.addWidget(self.shell_range)
-        bar.addWidget(import_btn)
-        bar.addWidget(sync_cmd_btn)
+        bar.addWidget(self.import_shell_btn)
+        bar.addWidget(self.sync_shell_btn)
         lay.addLayout(bar)
 
         self.shell_table = QTableWidget(0, 5)
@@ -365,7 +389,7 @@ class GitNotesTab(QWidget):
             return
         self.scan_git_btn.setEnabled(False)
         self.scan_git_btn.setText("⏳ 扫描中...")
-        self._git_worker = GitSyncWorker(self.storage, self.config, lookback_days=90)
+        self._git_worker = GitSyncWorker(self.storage, self.config.clone(), lookback_days=90, force_rediscover=True)
         self._git_worker.done.connect(self._on_git_sync_done)
         self._git_worker.start()
 
@@ -415,28 +439,47 @@ class GitNotesTab(QWidget):
                 "• 已经打开的终端执行一次 `source ~/.bashrc` 即可立即生效。",
             )
 
+    def _set_shell_buttons_enabled(self, enabled: bool) -> None:
+        self.import_shell_btn.setEnabled(enabled)
+        self.sync_shell_btn.setEnabled(enabled)
+
     def _import_recent_shell(self) -> None:
-        added = import_recent_history(self.storage, limit=50)
-        self.refresh_shell()
-        self.data_changed.emit()
-        if added > 0:
-            self.shell_status_lbl.setText(f"✅ 已从历史文件导入最近 {added} 条有效命令")
-        else:
-            self.shell_status_lbl.setText("最近的终端历史已全部在列表中，无新增条目")
+        if self._shell_worker and self._shell_worker.isRunning():
+            return
+        self._set_shell_buttons_enabled(False)
+        self.shell_status_lbl.setText("⏳ 正在从历史文件导入最近 50 条命令...")
+        self._shell_worker = ShellSyncWorker(self.storage, self.config.clone(), mode="import")
+        self._shell_worker.done.connect(self._on_shell_worker_done)
+        self._shell_worker.start()
 
     def _sync_shell_now(self) -> None:
         if not self.config.shell_history_enabled:
             self.shell_status_lbl.setText("⚠️ 请先在「偏好设置」中勾选“增量采集终端关键命令”")
             return
-        added = sync_shell_history(self.storage, self.config)
+        if self._shell_worker and self._shell_worker.isRunning():
+            return
+        self._set_shell_buttons_enabled(False)
+        self.shell_status_lbl.setText("⏳ 正在同步终端历史与活动进程...")
+        self._shell_worker = ShellSyncWorker(self.storage, self.config.clone(), mode="sync")
+        self._shell_worker.done.connect(self._on_shell_worker_done)
+        self._shell_worker.start()
+
+    def _on_shell_worker_done(self, mode: str, added: int) -> None:
+        self._set_shell_buttons_enabled(True)
         self.refresh_shell()
         self.data_changed.emit()
-        if added > 0:
-            self.shell_status_lbl.setText(f"✅ 同步成功：新增 {added} 条命令")
-        elif is_shell_hook_installed():
-            self.shell_status_lbl.setText("已是最新（暂无新执行命令；若在旧终端中执行，请先运行 source ~/.bashrc）")
+        if mode == "import":
+            if added > 0:
+                self.shell_status_lbl.setText(f"✅ 已从历史文件导入最近 {added} 条有效命令")
+            else:
+                self.shell_status_lbl.setText("最近的终端历史已全部在列表中，无新增条目")
         else:
-            self.shell_status_lbl.setText("未发现新落盘的命令（Bash 关闭终端才会写入历史；可点击上方「⚡ 一键开启终端实时同步」或「📥 导入最近 50 条历史」）")
+            if added > 0:
+                self.shell_status_lbl.setText(f"✅ 同步成功：新增 {added} 条命令")
+            elif is_shell_hook_installed():
+                self.shell_status_lbl.setText("已是最新（暂无新执行命令；若在旧终端中执行，请先运行 source ~/.bashrc）")
+            else:
+                self.shell_status_lbl.setText("未发现新落盘的命令（Bash 关闭终端才会写入历史；可点击上方「⚡ 一键开启终端实时同步」或「📥 导入最近 50 条历史」）")
 
     def _on_snap_clicked(self, row: int, _col: int) -> None:
         it = self.snap_table.item(row, 0)

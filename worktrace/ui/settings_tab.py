@@ -10,6 +10,7 @@ from PyQt5.QtCore import Qt, QThread, QTimer, pyqtSignal
 from PyQt5.QtWidgets import (
     QCheckBox,
     QComboBox,
+    QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
     QFrame,
@@ -66,6 +67,7 @@ class SettingsTab(QWidget):
         self._test_worker: Optional[LlmTestWorker] = None
         self._loading = False
         self._dirty = False
+        self._last_autostart_enabled = is_autostart_enabled()
 
         self._autosave_timer = QTimer(self)
         self._autosave_timer.setSingleShot(True)
@@ -132,6 +134,13 @@ class SettingsTab(QWidget):
         self.custom_prompt_edit.setPlaceholderText("可选：例如“偏机器人算法研发风格，按项目分点，突出解决的 Bug 与实验指标”")
         f_llm.addRow("自定义总结风格：", self.custom_prompt_edit)
 
+        self.temp_spin = QDoubleSpinBox()
+        self.temp_spin.setRange(0.0, 2.0)
+        self.temp_spin.setSingleStep(0.1)
+        self.temp_spin.setDecimals(2)
+        self.temp_spin.setToolTip("越低越严谨忠实，推荐 0.2 ~ 0.4")
+        f_llm.addRow("生成温度 (Temperature)：", self.temp_spin)
+
         test_row = QHBoxLayout()
         self.test_llm_btn = QPushButton("🔌 测试大模型连接")
         self.test_llm_btn.clicked.connect(self._test_llm)
@@ -159,11 +168,26 @@ class SettingsTab(QWidget):
         self.idle_spin.setSuffix(" 分钟")
         f_track.addRow("无操作空闲阈值：", self.idle_spin)
 
+        self.min_session_spin = QSpinBox()
+        self.min_session_spin.setRange(0, 60)
+        self.min_session_spin.setSuffix(" 秒")
+        self.min_session_spin.setToolTip("低于该时长的短暂切窗在离开时将被过滤（0 表示不过滤）")
+        f_track.addRow("最短有效会话时长：", self.min_session_spin)
+
+        self.retention_spin = QSpinBox()
+        self.retention_spin.setRange(0, 3650)
+        self.retention_spin.setSpecialValueText("永久保留")
+        self.retention_spin.setSuffix(" 天")
+        self.retention_spin.setToolTip("定期清理早于该天数的原始流水记录（工作总结与笔记永久保留）")
+        f_track.addRow("原始数据保留天数：", self.retention_spin)
+
         self.chk_auto_record = QCheckBox("打开软件时自动开始后台记录")
+        self.chk_start_minimized = QCheckBox("启动后直接最小化到系统托盘（不弹出主窗口）")
         self.chk_close_tray = QCheckBox("点击关闭按钮时最小化到 Ubuntu 顶部托盘（继续后台记录）")
         self.chk_autostart = QCheckBox("Ubuntu 开机登录时自动后台启动 WorkTrace")
         self.chk_auto_reports = QCheckBox("自动补全缺失的昨日日报 / 上周周报 / 上月月报")
         f_track.addRow("", self.chk_auto_record)
+        f_track.addRow("", self.chk_start_minimized)
         f_track.addRow("", self.chk_close_tray)
         f_track.addRow("", self.chk_autostart)
         f_track.addRow("", self.chk_auto_reports)
@@ -235,6 +259,9 @@ class SettingsTab(QWidget):
         self.chk_vision_delete = QCheckBox("分析完成后立即删除截屏原图，仅保留文字摘要（推荐，省空间且保护隐私）")
         f_vis.addRow("", self.chk_vision_delete)
 
+        self.chk_vision_active_window = QCheckBox("仅截取当前活动窗口（避免将分屏或后台敏感窗口截入图片）")
+        f_vis.addRow("", self.chk_vision_active_window)
+
         self.chk_vision_same = QCheckBox("复用上方主大模型接口（要求该模型支持图片输入，如 Gemini / GPT-4o / Qwen-VL / Ollama VL）")
         self.chk_vision_same.toggled.connect(self._toggle_vision_custom_fields)
         f_vis.addRow("", self.chk_vision_same)
@@ -295,9 +322,13 @@ class SettingsTab(QWidget):
         try:
             self.poll_spin.setValue(max(2, int(self.config.poll_interval_sec)))
             self.idle_spin.setValue(max(1, int(self.config.idle_threshold_sec // 60)))
+            self.min_session_spin.setValue(max(0, int(self.config.min_session_sec)))
+            self.retention_spin.setValue(max(0, int(self.config.data_retention_days)))
             self.chk_auto_record.setChecked(self.config.auto_start_recording)
+            self.chk_start_minimized.setChecked(self.config.start_minimized)
             self.chk_close_tray.setChecked(self.config.close_to_tray)
-            self.chk_autostart.setChecked(is_autostart_enabled())
+            self._last_autostart_enabled = is_autostart_enabled()
+            self.chk_autostart.setChecked(self._last_autostart_enabled)
             self.chk_auto_reports.setChecked(self.config.auto_generate_reports)
             self.export_dir_edit.setText(self.config.export_dir)
 
@@ -323,10 +354,12 @@ class SettingsTab(QWidget):
             self.model_edit.setText(self.config.llm_model)
             self.proxy_edit.setText(self.config.llm_proxy)
             self.custom_prompt_edit.setText(self.config.llm_custom_prompt)
+            self.temp_spin.setValue(float(self.config.llm_temperature))
 
             self.chk_vision_enabled.setChecked(self.config.vision_enabled)
             self.vision_interval_spin.setValue(max(1, int(self.config.vision_interval_min)))
             self.chk_vision_delete.setChecked(self.config.vision_delete_after_analysis)
+            self.chk_vision_active_window.setChecked(self.config.vision_capture_active_window_only)
             self.chk_vision_same.setChecked(self.config.vision_use_same_llm)
             self.vision_url_edit.setText(self.config.vision_base_url)
             self.vision_key_edit.setText(self.config.vision_api_key)
@@ -340,10 +373,19 @@ class SettingsTab(QWidget):
             self._dirty = False
 
     def _connect_autosave_signals(self) -> None:
-        for spin in (self.poll_spin, self.idle_spin, self.git_depth_spin, self.vision_interval_spin):
+        for spin in (
+            self.poll_spin,
+            self.idle_spin,
+            self.min_session_spin,
+            self.retention_spin,
+            self.git_depth_spin,
+            self.vision_interval_spin,
+            self.temp_spin,
+        ):
             spin.valueChanged.connect(self._schedule_autosave)
         for chk in (
             self.chk_auto_record,
+            self.chk_start_minimized,
             self.chk_close_tray,
             self.chk_autostart,
             self.chk_auto_reports,
@@ -355,6 +397,7 @@ class SettingsTab(QWidget):
             self.chk_llm_enabled,
             self.chk_vision_enabled,
             self.chk_vision_delete,
+            self.chk_vision_active_window,
             self.chk_vision_same,
         ):
             chk.toggled.connect(self._schedule_autosave)
@@ -441,11 +484,14 @@ class SettingsTab(QWidget):
             self.test_llm_status.setText(f"❌ 连接失败：{msg}")
             self.test_llm_status.setStyleSheet("color: #B91C1C;")
 
-    def _apply_and_persist(self) -> Optional[str]:
+    def _apply_and_persist(self, force_autostart: bool = False) -> Optional[str]:
         self._autosave_timer.stop()
         self.config.poll_interval_sec = self.poll_spin.value()
         self.config.idle_threshold_sec = self.idle_spin.value() * 60
+        self.config.min_session_sec = self.min_session_spin.value()
+        self.config.data_retention_days = self.retention_spin.value()
         self.config.auto_start_recording = self.chk_auto_record.isChecked()
+        self.config.start_minimized = self.chk_start_minimized.isChecked()
         self.config.close_to_tray = self.chk_close_tray.isChecked()
         self.config.auto_generate_reports = self.chk_auto_reports.isChecked()
         self.config.export_dir = self.export_dir_edit.text().strip() or self.config.export_dir
@@ -468,10 +514,12 @@ class SettingsTab(QWidget):
         self.config.llm_model = self.model_edit.text().strip()
         self.config.llm_proxy = self.proxy_edit.text().strip()
         self.config.llm_custom_prompt = self.custom_prompt_edit.text().strip()
+        self.config.llm_temperature = float(self.temp_spin.value())
 
         self.config.vision_enabled = self.chk_vision_enabled.isChecked()
         self.config.vision_interval_min = self.vision_interval_spin.value()
         self.config.vision_delete_after_analysis = self.chk_vision_delete.isChecked()
+        self.config.vision_capture_active_window_only = self.chk_vision_active_window.isChecked()
         self.config.vision_use_same_llm = self.chk_vision_same.isChecked()
         self.config.vision_base_url = self.vision_url_edit.text().strip()
         self.config.vision_api_key = self.vision_key_edit.text().strip()
@@ -488,10 +536,13 @@ class SettingsTab(QWidget):
         self._dirty = False
 
         autostart_err = None
-        try:
-            set_autostart(self.chk_autostart.isChecked(), self.exec_path, self.icon_path)
-        except Exception as e:
-            autostart_err = str(e)
+        want_autostart = self.chk_autostart.isChecked()
+        if force_autostart or want_autostart != self._last_autostart_enabled:
+            try:
+                set_autostart(want_autostart, self.exec_path, self.icon_path)
+                self._last_autostart_enabled = want_autostart
+            except Exception as e:
+                autostart_err = str(e)
 
         now_str = dt.datetime.now().strftime("%H:%M:%S")
         self.save_hint.setText(f"✅ 已保存至 ~/.config/worktrace/config.json（{now_str}）")
@@ -503,10 +554,10 @@ class SettingsTab(QWidget):
         """Persist settings without showing a modal popup (used by auto-save, tab switch, and exit)."""
         if self._loading:
             return
-        self._apply_and_persist()
+        self._apply_and_persist(force_autostart=False)
 
     def _save_with_dialog(self) -> None:
-        autostart_err = self._apply_and_persist()
+        autostart_err = self._apply_and_persist(force_autostart=True)
         if autostart_err:
             QMessageBox.warning(self, "开机自启设置提示", f"配置已保存，但写入开机自启文件失败：\n{autostart_err}")
         else:
