@@ -6,6 +6,7 @@ import datetime as dt
 from typing import List, Tuple
 
 from .config import AppConfig
+from .integrations import push_report_to_webhook, sync_report_to_obsidian
 from .logging_utils import get_logger
 from .storage import Storage
 from .summarizer import (
@@ -75,5 +76,30 @@ def auto_generate_missing_reports(
             content_md=md,
         )
         generated.append((period.period_type, period.period_key))
+
+        if config.obsidian_auto_sync and config.obsidian_vault_dir.strip():
+            try:
+                sync_report_to_obsidian(
+                    config.obsidian_vault_dir,
+                    config.obsidian_daily_template,
+                    period.period_type,
+                    period.period_key,
+                    period.title,
+                    md,
+                )
+            except Exception as exc:
+                _logger.warning("Auto Obsidian sync failed for %s: %s", period.period_key, exc)
+
+        if config.webhook_auto_push and config.webhook_url.strip():
+            try:
+                push_report_to_webhook(
+                    config.webhook_type,
+                    config.webhook_url,
+                    period.title,
+                    md,
+                    proxy=config.llm_proxy,
+                )
+            except Exception as exc:
+                _logger.warning("Auto webhook push failed for %s: %s", period.period_key, exc)
 
     return generated

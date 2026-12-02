@@ -96,7 +96,9 @@ class TestWorkTraceCore(unittest.TestCase):
         rec = ActivityRecorder(self.storage, self.config)
         base_ts = 1700000000.0
 
-        with mock.patch.object(rec.idle_detector, "get_idle_seconds", return_value=0.0), mock.patch(
+        with mock.patch("worktrace.collector.is_wayland_session", return_value=False), mock.patch.object(
+            rec.idle_detector, "get_idle_seconds", return_value=0.0
+        ), mock.patch(
             "worktrace.collector.get_active_window_x11",
             return_value=("Code", "motion_ctrl.py - BeyondMimic - Visual Studio Code", 100),
         ):
@@ -110,14 +112,18 @@ class TestWorkTraceCore(unittest.TestCase):
         self.assertEqual(rows[0].file_name, "motion_ctrl.py")
         self.assertGreaterEqual(rows[0].duration_sec, 10.0)
 
-        with mock.patch.object(rec.idle_detector, "get_idle_seconds", return_value=0.0), mock.patch(
+        with mock.patch("worktrace.collector.is_wayland_session", return_value=False), mock.patch.object(
+            rec.idle_detector, "get_idle_seconds", return_value=0.0
+        ), mock.patch(
             "worktrace.collector.get_active_window_x11",
             return_value=("google-chrome", "Secret - Incognito", 101),
         ):
             snap = rec.poll_once(now=base_ts + 15)
             self.assertTrue(snap.is_ignored)
 
-        with mock.patch.object(rec.idle_detector, "get_idle_seconds", return_value=400.0):
+        with mock.patch("worktrace.collector.is_wayland_session", return_value=False), mock.patch.object(
+            rec.idle_detector, "get_idle_seconds", return_value=400.0
+        ):
             snap = rec.poll_once(now=base_ts + 20)
             self.assertTrue(snap.is_idle)
 
@@ -365,6 +371,7 @@ class TestWorkTraceCore(unittest.TestCase):
         from PyQt5.QtWidgets import QApplication
         from worktrace.ui.dashboard_tab import DashboardTab
         from worktrace.ui.git_notes_tab import GitNotesTab
+        from worktrace.ui.memory_tab import MemoryTab
         from worktrace.ui.reports_tab import ReportsTab
         from worktrace.ui.settings_tab import SettingsTab
 
@@ -372,6 +379,7 @@ class TestWorkTraceCore(unittest.TestCase):
         d_tab = DashboardTab(self.storage)
         r_tab = ReportsTab(self.storage, self.config)
         g_tab = GitNotesTab(self.storage, self.config)
+        m_tab = MemoryTab(self.storage, self.config)
         s_tab = SettingsTab(self.config, "/tmp/run.sh", "/tmp/icon.png")
 
         d_tab.refresh_data()
@@ -382,6 +390,7 @@ class TestWorkTraceCore(unittest.TestCase):
         d_tab.close()
         r_tab.close()
         g_tab.close()
+        m_tab.close()
         s_tab.close()
 
     def test_single_instance_handshake_ack_and_unresponsive_peer(self) -> None:
@@ -434,7 +443,9 @@ class TestWorkTraceCore(unittest.TestCase):
         base_ts = 1700000000.0
 
         # Active work for 60s, then user leaves desk; idle reaches 300s at base_ts + 360s
-        with mock.patch.object(rec.idle_detector, "get_idle_seconds", side_effect=[0.0, 0.0, 300.0]), mock.patch(
+        with mock.patch("worktrace.collector.is_wayland_session", return_value=False), mock.patch.object(
+            rec.idle_detector, "get_idle_seconds", side_effect=[0.0, 0.0, 300.0]
+        ), mock.patch(
             "worktrace.collector.get_active_window_x11",
             return_value=("Code", "main.py - proj - Visual Studio Code", 10),
         ):
@@ -448,7 +459,9 @@ class TestWorkTraceCore(unittest.TestCase):
         self.assertAlmostEqual(rows[0].end_ts, base_ts + 60.0, places=2)
 
         # Transient 2-second switch should be removed when switching to another window
-        with mock.patch.object(rec.idle_detector, "get_idle_seconds", return_value=0.0), mock.patch(
+        with mock.patch("worktrace.collector.is_wayland_session", return_value=False), mock.patch.object(
+            rec.idle_detector, "get_idle_seconds", return_value=0.0
+        ), mock.patch(
             "worktrace.collector.get_active_window_x11",
             side_effect=[
                 ("firefox", "Temp Tab - Firefox", 20),
@@ -638,6 +651,210 @@ class TestWorkTraceCore(unittest.TestCase):
         cloned = loaded.clone()
         cloned.git_scan_roots.append("/tmp/extra")
         self.assertNotIn("/tmp/extra", loaded.git_scan_roots)
+
+    def test_wayland_dbus_parsers_and_extension_installer(self) -> None:
+        from worktrace.wayland import (
+            get_active_window_wayland,
+            get_idle_seconds_gnome_dbus,
+            install_gnome_extension,
+            is_gnome_extension_installed,
+            parse_gdbus_string,
+            parse_gdbus_uint64,
+            uninstall_gnome_extension,
+        )
+
+        self.assertEqual(parse_gdbus_uint64("(uint64 12345,)"), 12345)
+        self.assertEqual(parse_gdbus_string("('{\"title\": \"hi\"}',)"), '{"title": "hi"}')
+        self.assertEqual(parse_gdbus_string("('it\\'s ok',)"), "it's ok")
+
+        with mock.patch("worktrace.wayland._call_gdbus", return_value="(uint64 4500,)"):
+            self.assertAlmostEqual(get_idle_seconds_gnome_dbus() or 0.0, 4.5, places=2)
+
+        payload = json.dumps({"wm_class": "Code", "title": "main.py - demo - Visual Studio Code", "pid": 4321})
+        with mock.patch("worktrace.wayland._call_gdbus", return_value=f"('{payload}',)"):
+            win = get_active_window_wayland()
+            self.assertEqual(win, ("Code", "main.py - demo - Visual Studio Code", 4321))
+
+        ext_dir = self.tmp / "gnome-ext"
+        self.assertFalse(is_gnome_extension_installed(ext_dir))
+        ok, _ = install_gnome_extension(ext_dir=ext_dir, enable=False)
+        self.assertTrue(ok)
+        self.assertTrue(is_gnome_extension_installed(ext_dir))
+        ok2, _ = uninstall_gnome_extension(ext_dir=ext_dir)
+        self.assertTrue(ok2)
+        self.assertFalse(is_gnome_extension_installed(ext_dir))
+
+    def test_analytics_work_blocks_and_focus_metrics(self) -> None:
+        from worktrace.analytics import build_work_blocks, compute_focus_metrics
+        from worktrace.storage import ActivityRecord
+
+        t0 = 1700000000.0
+        # 25 min in VS Code on projA, with a 20s brief Feishu glance in the middle
+        acts = [
+            ActivityRecord(1, t0, t0 + 900, 900, "VS Code", "Code", "编程开发", "a.py - projA", 1, "projA", "a.py"),
+            ActivityRecord(2, t0 + 900, t0 + 920, 20, "飞书", "feishu", "沟通协作", "消息通知", 2, "", ""),
+            ActivityRecord(3, t0 + 920, t0 + 1520, 600, "终端", "gnome-terminal", "编程开发", "u@h: ~/projA", 3, "projA", ""),
+            ActivityRecord(4, t0 + 2000, t0 + 2300, 300, "Google Chrome", "chrome", "浏览器调研", "Docs", 4, "", ""),
+        ]
+        blocks = build_work_blocks(acts)
+        # First 3 activities merge into one projA block (1520s >= 1200s -> deep focus)
+        self.assertEqual(len(blocks), 2)
+        self.assertEqual(blocks[0].project_name, "projA")
+        self.assertTrue(blocks[0].is_deep_focus)
+        self.assertEqual(blocks[0].switches, 3)
+
+        metrics = compute_focus_metrics(acts, blocks=blocks)
+        self.assertEqual(metrics.deep_focus_blocks, 1)
+        self.assertAlmostEqual(metrics.deep_focus_sec, 1520.0, places=1)
+        self.assertEqual(metrics.context_switches, 3)
+        self.assertGreater(metrics.focus_score, 60)
+
+    def test_fts5_search_and_memory_qa(self) -> None:
+        from worktrace.memory_qa import ask_work_memory
+
+        now = time.time()
+        self.storage.add_note("修复了 ROS2 延迟抖动 bug，调整了队列大小", tag="解决问题", created_ts=now - 120)
+        self.storage.insert_shell_commands(
+            [{"executed_ts": now - 60, "shell": "bash", "command": "colcon build --packages-select ros2_lcm_bridge", "category": "编译构建"}]
+        )
+        self.storage.upsert_git_commits(
+            [
+                {
+                    "repo_name": "ros2_lcm_bridge",
+                    "repo_path": "/tmp/ros2_lcm_bridge",
+                    "commit_hash": "abc1234567890",
+                    "author": "Tester",
+                    "committed_ts": now - 30,
+                    "message": "fix: clamp latency spike in bridge callback",
+                    "files_changed": 1,
+                    "insertions": 12,
+                    "deletions": 3,
+                    "changed_files": "src/bridge_node.cpp",
+                    "diff_summary": "+ clamp_latency();",
+                }
+            ]
+        )
+
+        # Chinese + English FTS/substring search
+        hits_cn = self.storage.search_work_memory("延迟抖动", days=7)
+        self.assertTrue(any("延迟抖动" in h["body"] for h in hits_cn))
+        hits_en = self.storage.search_work_memory("bridge_node.cpp", days=7)
+        self.assertTrue(any("bridge_node.cpp" in h["body"] for h in hits_en))
+
+        # Offline Q&A fallback
+        ans_off, ev_off = ask_work_memory(self.storage, self.config, "我最近对 ros2_lcm_bridge 做了什么改动？")
+        self.assertIn("本地工作记忆检索结果", ans_off)
+        self.assertTrue(len(ev_off) >= 1)
+
+        # LLM Q&A path with mock
+        llm_cfg = AppConfig(llm_enabled=True, llm_base_url="https://api.example.com/v1", llm_model="test-model")
+        with mock.patch("worktrace.memory_qa.call_llm_chat", return_value="你修复了 bridge callback 的延迟抖动问题。"):
+            ans_llm, _ = ask_work_memory(self.storage, llm_cfg, "上周 ros2_lcm_bridge 改了什么？")
+            self.assertIn("延迟抖动", ans_llm)
+
+    def test_mcp_server_protocol_and_secret_redaction(self) -> None:
+        from worktrace.mcp_server import WorkTraceMCPServer
+
+        now = time.time()
+        self.storage.add_note("完成接口重构，注意勿泄露 secret=supersecret123", tag="已完成", created_ts=now)
+        self.storage.save_report("daily", dt.date.today().strftime("%Y-%m-%d"), "测试日报", now - 3600, now, "local", "# 日报\n- 测试内容")
+
+        srv = WorkTraceMCPServer(self.storage, self.config)
+        init_resp = srv.handle_request({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+        self.assertEqual(init_resp["result"]["serverInfo"]["name"], "worktrace-mcp")
+
+        list_resp = srv.handle_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+        tool_names = [t["name"] for t in list_resp["result"]["tools"]]
+        self.assertIn("get_work_summary", tool_names)
+        self.assertIn("search_work_history", tool_names)
+
+        search_resp = srv.handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": "search_work_history", "arguments": {"query": "接口重构", "days": 7}},
+            }
+        )
+        txt = search_resp["result"]["content"][0]["text"]
+        self.assertIn("接口重构", txt)
+        self.assertNotIn("supersecret123", txt)
+        self.assertIn("[REDACTED]", txt)
+
+        rep_resp = srv.handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {"name": "get_saved_report", "arguments": {"period_type": "daily"}},
+            }
+        )
+        self.assertIn("测试内容", rep_resp["result"]["content"][0]["text"])
+
+    def test_obsidian_sync_and_webhook_push(self) -> None:
+        from worktrace.integrations import push_report_to_webhook, sync_report_to_obsidian
+
+        vault = self.tmp / "obsidian_vault"
+        vault.mkdir()
+        note_path = vault / "Daily" / "2026-12-02.md"
+        note_path.parent.mkdir(parents=True)
+        note_path.write_text("# My Manual Header\n\nManual notes here.\n", encoding="utf-8")
+
+        out1 = sync_report_to_obsidian(
+            str(vault), "Daily/{date}.md", "daily", "2026-12-02", "工作日报", "## 总结 v1\n- 任务 A"
+        )
+        self.assertEqual(out1, note_path.resolve())
+        content1 = note_path.read_text(encoding="utf-8")
+        self.assertIn("Manual notes here.", content1)
+        self.assertIn("总结 v1", content1)
+
+        # Second sync updates marker block idempotently without duplicating or losing manual text
+        sync_report_to_obsidian(
+            str(vault), "Daily/{date}.md", "daily", "2026-12-02", "工作日报", "## 总结 v2\n- 任务 B"
+        )
+        content2 = note_path.read_text(encoding="utf-8")
+        self.assertIn("Manual notes here.", content2)
+        self.assertNotIn("总结 v1", content2)
+        self.assertIn("总结 v2", content2)
+        self.assertEqual(content2.count("WORKTRACE:START daily:2026-12-02"), 1)
+
+        # Path traversal guard
+        with self.assertRaises(ValueError):
+            sync_report_to_obsidian(str(vault), "../escape.md", "daily", "2026-12-02", "t", "x")
+
+        # Mock HTTP server for Feishu / DingTalk / WeCom webhook push
+        received = []
+
+        class _HookHandler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                received.append(json.loads(self.rfile.read(length).decode("utf-8")))
+                raw = json.dumps({"code": 0, "msg": "success"}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def log_message(self, format, *args) -> None:
+                return
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), _HookHandler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            url = f"http://127.0.0.1:{port}/hook"
+            push_report_to_webhook("飞书", url, "日报", "- 完成 A")
+            push_report_to_webhook("钉钉", url, "日报", "- 完成 B")
+            push_report_to_webhook("企业微信", url, "日报", "- 完成 C")
+            self.assertEqual(len(received), 3)
+            self.assertEqual(received[0]["msg_type"], "interactive")
+            self.assertEqual(received[1]["msgtype"], "markdown")
+            self.assertEqual(received[2]["msgtype"], "markdown")
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
 
 if __name__ == "__main__":

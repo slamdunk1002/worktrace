@@ -8,6 +8,7 @@ from typing import Optional
 
 from PyQt5.QtCore import Qt, QThread, QTimer, pyqtSignal
 from PyQt5.QtWidgets import (
+    QApplication,
     QCheckBox,
     QComboBox,
     QDoubleSpinBox,
@@ -28,8 +29,16 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
+from ..collector import is_wayland_session
 from ..config import AppConfig, LLM_PRESETS, is_autostart_enabled, set_autostart
+from ..integrations import WEBHOOK_TYPES, push_report_to_webhook
 from ..summarizer import test_llm_connection
+from ..wayland import (
+    install_gnome_extension,
+    is_gnome_extension_enabled,
+    is_gnome_extension_installed,
+    uninstall_gnome_extension,
+)
 
 
 class LlmTestWorker(QThread):
@@ -199,6 +208,16 @@ class SettingsTab(QWidget):
         exp_row.addWidget(self.export_dir_edit, 1)
         exp_row.addWidget(exp_btn)
         f_track.addRow("默认报告导出目录：", exp_row)
+
+        wl_row = QHBoxLayout()
+        self.wayland_ext_status = QLabel("")
+        self.wayland_ext_status.setWordWrap(True)
+        self.wayland_ext_btn = QPushButton("")
+        self.wayland_ext_btn.clicked.connect(self._toggle_gnome_extension)
+        wl_row.addWidget(self.wayland_ext_status, 1)
+        wl_row.addWidget(self.wayland_ext_btn)
+        f_track.addRow("GNOME Wayland 窗口采集：", wl_row)
+        self._refresh_wayland_ext_status()
         lay.addWidget(g_track)
 
         # ---- 3. Deep Work Perception: Git Diff + Uncommitted + Shell History ----
@@ -294,6 +313,65 @@ class SettingsTab(QWidget):
         f_priv.addRow("忽略的标题关键词：", self.ignored_kw_edit)
         lay.addWidget(g_priv)
 
+        # ---- 6. External Integrations & MCP Server ----
+        g_ext = QGroupBox("外部集成与 MCP 服务（Obsidian · 飞书/钉钉/企微 · AI Agent MCP）")
+        f_ext = QFormLayout(g_ext)
+        f_ext.setSpacing(8)
+
+        obs_row = QHBoxLayout()
+        self.obsidian_dir_edit = QLineEdit()
+        self.obsidian_dir_edit.setPlaceholderText("选择 Obsidian Vault 根目录（留空则不启用）")
+        obs_btn = QPushButton("浏览...")
+        obs_btn.clicked.connect(self._browse_obsidian_dir)
+        obs_row.addWidget(self.obsidian_dir_edit, 1)
+        obs_row.addWidget(obs_btn)
+        f_ext.addRow("Obsidian Vault 目录：", obs_row)
+
+        self.obsidian_tpl_edit = QLineEdit()
+        self.obsidian_tpl_edit.setPlaceholderText("Daily/{date}.md")
+        f_ext.addRow("Obsidian 笔记路径模板：", self.obsidian_tpl_edit)
+
+        self.chk_obsidian_auto = QCheckBox("自动生成日报/周报后自动写入 Obsidian 笔记")
+        f_ext.addRow("", self.chk_obsidian_auto)
+
+        self.webhook_type_combo = QComboBox()
+        self.webhook_type_combo.addItems(list(WEBHOOK_TYPES))
+        f_ext.addRow("IM 机器人类型：", self.webhook_type_combo)
+
+        wh_row = QHBoxLayout()
+        self.webhook_url_edit = QLineEdit()
+        self.webhook_url_edit.setPlaceholderText("https://open.feishu.cn/open-apis/bot/v2/hook/...")
+        self.webhook_test_btn = QPushButton("发送测试")
+        self.webhook_test_btn.clicked.connect(self._test_webhook)
+        wh_row.addWidget(self.webhook_url_edit, 1)
+        wh_row.addWidget(self.webhook_test_btn)
+        f_ext.addRow("Webhook URL：", wh_row)
+
+        self.chk_webhook_auto = QCheckBox("自动补全报告后自动推送到 IM 群机器人")
+        f_ext.addRow("", self.chk_webhook_auto)
+
+        mcp_row = QHBoxLayout()
+        repo_root = str(Path(self.exec_path).resolve().parent)
+        self._mcp_snippet = (
+            '{\n'
+            '  "mcpServers": {\n'
+            '    "worktrace": {\n'
+            '      "command": "/usr/bin/python3",\n'
+            '      "args": ["-m", "worktrace.mcp_server"],\n'
+            f'      "env": {{"PYTHONPATH": "{repo_root}"}}\n'
+            '    }\n'
+            '  }\n'
+            '}'
+        )
+        self.mcp_preview = QLabel(f"<code>python3 -m worktrace.mcp_server</code>（只读 stdio MCP，支持 Claude/Cursor/Antigravity）")
+        self.mcp_preview.setWordWrap(True)
+        self.mcp_copy_btn = QPushButton("📋 复制 MCP 配置 JSON")
+        self.mcp_copy_btn.clicked.connect(self._copy_mcp_config)
+        mcp_row.addWidget(self.mcp_preview, 1)
+        mcp_row.addWidget(self.mcp_copy_btn)
+        f_ext.addRow("本地 MCP Server：", mcp_row)
+        lay.addWidget(g_ext)
+
         scroll.setWidget(container)
         outer.addWidget(scroll, 1)
 
@@ -368,6 +446,17 @@ class SettingsTab(QWidget):
 
             self.ignored_apps_edit.setPlainText("\n".join(self.config.ignored_apps))
             self.ignored_kw_edit.setPlainText("\n".join(self.config.ignored_title_keywords))
+
+            self.obsidian_dir_edit.setText(self.config.obsidian_vault_dir)
+            self.obsidian_tpl_edit.setText(self.config.obsidian_daily_template)
+            self.chk_obsidian_auto.setChecked(self.config.obsidian_auto_sync)
+            wh_idx = self.webhook_type_combo.findText(self.config.webhook_type)
+            if wh_idx >= 0:
+                self.webhook_type_combo.blockSignals(True)
+                self.webhook_type_combo.setCurrentIndex(wh_idx)
+                self.webhook_type_combo.blockSignals(False)
+            self.webhook_url_edit.setText(self.config.webhook_url)
+            self.chk_webhook_auto.setChecked(self.config.webhook_auto_push)
         finally:
             self._loading = False
             self._dirty = False
@@ -399,6 +488,8 @@ class SettingsTab(QWidget):
             self.chk_vision_delete,
             self.chk_vision_active_window,
             self.chk_vision_same,
+            self.chk_obsidian_auto,
+            self.chk_webhook_auto,
         ):
             chk.toggled.connect(self._schedule_autosave)
         for le in (
@@ -412,8 +503,12 @@ class SettingsTab(QWidget):
             self.vision_url_edit,
             self.vision_key_edit,
             self.vision_model_edit,
+            self.obsidian_dir_edit,
+            self.obsidian_tpl_edit,
+            self.webhook_url_edit,
         ):
             le.textChanged.connect(self._schedule_autosave)
+        self.webhook_type_combo.currentTextChanged.connect(self._schedule_autosave)
         self.ignored_apps_edit.textChanged.connect(self._schedule_autosave)
         self.ignored_kw_edit.textChanged.connect(self._schedule_autosave)
 
@@ -437,6 +532,54 @@ class SettingsTab(QWidget):
         d = QFileDialog.getExistingDirectory(self, "选择默认报告导出目录", self.export_dir_edit.text())
         if d:
             self.export_dir_edit.setText(d)
+
+    def _browse_obsidian_dir(self) -> None:
+        d = QFileDialog.getExistingDirectory(self, "选择 Obsidian Vault 根目录", self.obsidian_dir_edit.text() or str(Path.home()))
+        if d:
+            self.obsidian_dir_edit.setText(d)
+
+    def _refresh_wayland_ext_status(self) -> None:
+        installed = is_gnome_extension_installed()
+        enabled = is_gnome_extension_enabled()
+        sess = "Wayland" if is_wayland_session() else "X11/Xorg"
+        if installed and enabled:
+            self.wayland_ext_status.setText(f"✅ 已安装并启用（当前会话：{sess}）")
+            self.wayland_ext_btn.setText("卸载 GNOME 扩展")
+        elif installed:
+            self.wayland_ext_status.setText(f"⚠️ 已安装但未激活（当前会话：{sess}，重登桌面后生效）")
+            self.wayland_ext_btn.setText("卸载 GNOME 扩展")
+        else:
+            self.wayland_ext_status.setText(f"未安装（当前会话：{sess}；Wayland 下建议开启以采集前台窗口）")
+            self.wayland_ext_btn.setText("⚡ 一键安装并开启扩展")
+
+    def _toggle_gnome_extension(self) -> None:
+        if is_gnome_extension_installed():
+            ok, msg = uninstall_gnome_extension()
+        else:
+            ok, msg = install_gnome_extension(enable=True)
+        self._refresh_wayland_ext_status()
+        if ok:
+            QMessageBox.information(self, "GNOME Wayland 扩展", msg)
+        else:
+            QMessageBox.warning(self, "GNOME Wayland 扩展", msg)
+
+    def _test_webhook(self) -> None:
+        self.save_silently()
+        try:
+            push_report_to_webhook(
+                self.webhook_type_combo.currentText(),
+                self.webhook_url_edit.text(),
+                "WorkTrace Webhook 测试",
+                "### WorkTrace 工作迹\n- 连接测试成功！后续日报/周报可一键推送到本群。",
+                proxy=self.proxy_edit.text(),
+            )
+            QMessageBox.information(self, "测试成功", "测试消息已发送，请检查群聊是否收到。")
+        except Exception as exc:
+            QMessageBox.warning(self, "测试失败", str(exc))
+
+    def _copy_mcp_config(self) -> None:
+        QApplication.clipboard().setText(self._mcp_snippet)
+        QMessageBox.information(self, "已复制", "已将 WorkTrace 只读 MCP Server 配置复制到剪贴板。")
 
     def _add_git_dir(self) -> None:
         d = QFileDialog.getExistingDirectory(self, "选择包含 Git 项目的目录", str(Path.home()))
@@ -531,6 +674,13 @@ class SettingsTab(QWidget):
         self.config.ignored_title_keywords = [
             s.strip() for s in self.ignored_kw_edit.toPlainText().splitlines() if s.strip()
         ]
+
+        self.config.obsidian_vault_dir = self.obsidian_dir_edit.text().strip()
+        self.config.obsidian_daily_template = self.obsidian_tpl_edit.text().strip() or "Daily/{date}.md"
+        self.config.obsidian_auto_sync = self.chk_obsidian_auto.isChecked()
+        self.config.webhook_type = self.webhook_type_combo.currentText()
+        self.config.webhook_url = self.webhook_url_edit.text().strip()
+        self.config.webhook_auto_push = self.chk_webhook_auto.isChecked()
 
         self.config.save()
         self._dirty = False

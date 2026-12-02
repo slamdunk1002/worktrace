@@ -30,6 +30,7 @@ from PyQt5.QtWidgets import (
 
 from ..config import AppConfig
 from ..git_scanner import sync_git_commits
+from ..integrations import push_report_to_webhook, sync_report_to_obsidian
 from ..logging_utils import get_logger
 from ..shell_tracker import sync_shell_history
 from ..storage import ReportRecord, Storage
@@ -89,12 +90,38 @@ class SummaryWorker(QThread):
             self.failed.emit(str(e))
 
 
+class WebhookPushWorker(QThread):
+    done = pyqtSignal(bool, str)
+
+    def __init__(self, webhook_type: str, webhook_url: str, title: str, content_md: str, proxy: str = "") -> None:
+        super().__init__()
+        self.webhook_type = webhook_type
+        self.webhook_url = webhook_url
+        self.title = title
+        self.content_md = content_md
+        self.proxy = proxy
+
+    def run(self) -> None:
+        try:
+            resp = push_report_to_webhook(
+                self.webhook_type,
+                self.webhook_url,
+                self.title,
+                self.content_md,
+                proxy=self.proxy,
+            )
+            self.done.emit(True, resp)
+        except Exception as exc:
+            self.done.emit(False, str(exc))
+
+
 class ReportsTab(QWidget):
     def __init__(self, storage: Storage, config: AppConfig, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.storage = storage
         self.config = config
         self._worker: Optional[SummaryWorker] = None
+        self._push_worker: Optional[WebhookPushWorker] = None
         self._current_report: Optional[ReportRecord] = None
         self._current_period: Optional[PeriodSpec] = None
         self._editor_dirty = False
@@ -200,6 +227,12 @@ class ReportsTab(QWidget):
         self.export_btn = QPushButton("📤 导出 .md")
         self.export_btn.clicked.connect(self._export_markdown)
 
+        self.obsidian_btn = QPushButton("📓 写入 Obsidian")
+        self.obsidian_btn.clicked.connect(self._sync_to_obsidian)
+
+        self.webhook_btn = QPushButton("🚀 推送到 IM")
+        self.webhook_btn.clicked.connect(self._push_to_webhook)
+
         self.delete_btn = QPushButton("删除")
         self.delete_btn.setObjectName("DangerButton")
         self.delete_btn.clicked.connect(self._delete_current_report)
@@ -208,6 +241,8 @@ class ReportsTab(QWidget):
         r_hdr.addWidget(self.save_edit_btn)
         r_hdr.addWidget(self.copy_btn)
         r_hdr.addWidget(self.export_btn)
+        r_hdr.addWidget(self.obsidian_btn)
+        r_hdr.addWidget(self.webhook_btn)
         r_hdr.addWidget(self.delete_btn)
         r_lay.addLayout(r_hdr)
 
@@ -469,6 +504,62 @@ class ReportsTab(QWidget):
         if path_str:
             Path(path_str).write_text(text, encoding="utf-8")
             QMessageBox.information(self, "导出成功", f"报告已保存至：\n{path_str}")
+
+    def _sync_to_obsidian(self) -> None:
+        text = self.editor.toPlainText().strip()
+        if not text:
+            QMessageBox.information(self, "无内容", "请先生成一份工作总结再写入 Obsidian。")
+            return
+        period = self._current_period or self._selected_period()
+        ptype = self._current_report.period_type if self._current_report else period.period_type
+        pkey = self._current_report.period_key if self._current_report else period.period_key
+        title = self._current_report.title if self._current_report else period.title
+        try:
+            target = sync_report_to_obsidian(
+                self.config.obsidian_vault_dir,
+                self.config.obsidian_daily_template,
+                ptype,
+                pkey,
+                title,
+                text,
+            )
+            self.report_meta_lbl.setText(f"✅ 已同步至 Obsidian：{target}")
+            QMessageBox.information(self, "写入 Obsidian 成功", f"已同步到：\n{target}")
+        except Exception as exc:
+            QMessageBox.warning(self, "写入 Obsidian 失败", str(exc))
+
+    def _push_to_webhook(self) -> None:
+        if self._push_worker and self._push_worker.isRunning():
+            return
+        text = self.editor.toPlainText().strip()
+        if not text:
+            QMessageBox.information(self, "无内容", "请先生成一份工作总结再推送。")
+            return
+        if not self.config.webhook_url.strip():
+            QMessageBox.warning(self, "未配置 Webhook", "请先在「偏好设置」的「外部集成与 MCP 服务」中填写飞书/钉钉/企微 Webhook URL。")
+            return
+        title = self._current_report.title if self._current_report else self._selected_period().title
+        self.webhook_btn.setEnabled(False)
+        self.webhook_btn.setText("⏳ 推送中...")
+        self._push_worker = WebhookPushWorker(
+            self.config.webhook_type,
+            self.config.webhook_url,
+            title,
+            text,
+            proxy=self.config.llm_proxy,
+        )
+        self._push_worker.done.connect(self._on_webhook_done)
+        self._push_worker.start()
+
+    def _on_webhook_done(self, ok: bool, msg: str) -> None:
+        self.webhook_btn.setEnabled(True)
+        self.webhook_btn.setText("🚀 推送到 IM")
+        if ok:
+            self.report_meta_lbl.setText(f"✅ 已推送到 {self.config.webhook_type}")
+            QMessageBox.information(self, "推送成功", f"报告已成功推送到 {self.config.webhook_type}。")
+        else:
+            self.report_meta_lbl.setText(f"❌ 推送失败：{msg}")
+            QMessageBox.warning(self, "推送失败", msg)
 
     def _delete_current_report(self) -> None:
         if not self._current_report:

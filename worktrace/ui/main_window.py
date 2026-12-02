@@ -36,6 +36,7 @@ from ..storage import Storage
 from .dashboard_tab import DashboardTab
 from .git_notes_tab import GitNotesTab
 from .icons import ensure_desktop_icon_file, make_app_icon, make_tray_icon
+from .memory_tab import MemoryTab
 from .reports_tab import ReportsTab
 from .settings_tab import SettingsTab
 
@@ -233,7 +234,8 @@ class MainWindow(QMainWindow):
             ("📊  今日概览", 0),
             ("📑  工作总结", 1),
             ("🔍  工作内容明细", 2),
-            ("⚙️  偏好设置", 3),
+            ("🧠  记忆搜索与问答", 3),
+            ("⚙️  偏好设置", 4),
         ]
         for label, idx in nav_items:
             btn = QPushButton(label)
@@ -261,6 +263,7 @@ class MainWindow(QMainWindow):
         self.dashboard_tab = DashboardTab(self.storage)
         self.reports_tab = ReportsTab(self.storage, self.config)
         self.git_notes_tab = GitNotesTab(self.storage, self.config)
+        self.memory_tab = MemoryTab(self.storage, self.config)
         self.settings_tab = SettingsTab(self.config, self.exec_path, self.icon_path)
 
         self.dashboard_tab.toggle_recording_requested.connect(self.toggle_recording)
@@ -272,6 +275,7 @@ class MainWindow(QMainWindow):
         self.pages.addWidget(self.dashboard_tab)
         self.pages.addWidget(self.reports_tab)
         self.pages.addWidget(self.git_notes_tab)
+        self.pages.addWidget(self.memory_tab)
         self.pages.addWidget(self.settings_tab)
         root.addWidget(self.pages, 1)
 
@@ -280,7 +284,7 @@ class MainWindow(QMainWindow):
 
     def switch_page(self, idx: int) -> None:
         # Auto-flush any pending settings edits before leaving Settings page
-        if self.pages.currentIndex() == 3 and idx != 3:
+        if self.pages.currentIndex() == 4 and idx != 4:
             self.settings_tab.save_silently()
         self.pages.setCurrentIndex(idx)
         for i, btn in enumerate(self.nav_buttons):
@@ -559,8 +563,10 @@ class MainWindow(QMainWindow):
             self._maint_worker,
             self._vision_worker,
             self.reports_tab._worker,
+            self.reports_tab._push_worker,
             self.git_notes_tab._git_worker,
             self.git_notes_tab._shell_worker,
+            self.memory_tab._qa_worker,
             self.settings_tab._test_worker,
         )
         still_running = False

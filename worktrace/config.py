@@ -121,6 +121,14 @@ class AppConfig:
     export_dir: str = str(DEFAULT_EXPORT_DIR)
     data_retention_days: int = 0
 
+    # External integrations (Obsidian & IM Webhooks)
+    obsidian_vault_dir: str = ""
+    obsidian_daily_template: str = "Daily/{date}.md"
+    obsidian_auto_sync: bool = False
+    webhook_type: str = "飞书"
+    webhook_url: str = ""
+    webhook_auto_push: bool = False
+
     def clone(self) -> "AppConfig":
         """Return an isolated deep copy safe to pass to background worker threads."""
         return copy.deepcopy(self)

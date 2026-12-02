@@ -11,6 +11,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
+from .analytics import FocusMetrics, WorkBlock, build_work_blocks, compute_focus_metrics
 from .config import AppConfig
 from .privacy import redact_secrets
 from .storage import (
@@ -108,6 +109,9 @@ def collect_period_data(storage: Storage, period: PeriodSpec) -> Dict[str, Any]:
     code_snapshots = storage.get_code_snapshots(s_ts, e_ts, limit=40)
     shell_commands = storage.get_shell_commands(s_ts, e_ts, limit=120)
     screen_insights = storage.get_screen_insights(s_ts, e_ts, limit=80)
+    activities = storage.get_activities(s_ts, e_ts, limit=None)
+    work_blocks = build_work_blocks(activities)
+    focus_metrics = compute_focus_metrics(activities, blocks=work_blocks)
 
     daily_map = storage.get_daily_active_seconds(s_ts, e_ts)
     daily_stats: List[Dict[str, Any]] = []
@@ -144,6 +148,8 @@ def collect_period_data(storage: Storage, period: PeriodSpec) -> Dict[str, Any]:
         "shell_commands": shell_commands,
         "screen_insights": screen_insights,
         "daily_stats": daily_stats,
+        "work_blocks": work_blocks,
+        "focus_metrics": focus_metrics,
     }
 
 
@@ -187,6 +193,8 @@ def generate_local_markdown(data: Dict[str, Any]) -> str:
     screen_insights: List[ScreenInsightRecord] = data["screen_insights"]
     daily_stats: List[Dict[str, Any]] = data["daily_stats"]
     active_days: int = data["active_days"]
+    work_blocks: List[WorkBlock] = data.get("work_blocks") or []
+    focus_metrics: Optional[FocusMetrics] = data.get("focus_metrics")
 
     lines: List[str] = [f"# {period.title}", ""]
 
@@ -197,6 +205,12 @@ def generate_local_markdown(data: Dict[str, Any]) -> str:
         return "\n".join(lines)
 
     lines.append(f"- **有效活跃时长**：{format_duration(total_sec)}")
+    if focus_metrics and focus_metrics.total_sec >= 60:
+        lines.append(
+            f"- **深度专注时长**：{format_duration(focus_metrics.deep_focus_sec)}"
+            f"（{focus_metrics.deep_focus_blocks} 个专注块，最长 {format_duration(focus_metrics.longest_focus_sec)}，"
+            f"专注评分 {focus_metrics.focus_score}/100，切窗 {focus_metrics.switches_per_hour}/小时）"
+        )
     if period.period_type == "daily" and first_ts and last_ts:
         f_str = dt.datetime.fromtimestamp(first_ts).strftime("%H:%M")
         l_str = dt.datetime.fromtimestamp(last_ts).strftime("%H:%M")
@@ -313,6 +327,17 @@ def generate_local_markdown(data: Dict[str, Any]) -> str:
         lines.append(f"**常用软件**：{top_apps}")
         lines.append("")
 
+    if work_blocks:
+        top_blocks = sorted(work_blocks, key=lambda b: b.duration_sec, reverse=True)[:10]
+        lines.append("### 核心工作时段（语义合并）")
+        for blk in sorted(top_blocks, key=lambda b: b.start_ts):
+            fmt = "%H:%M" if period.period_type == "daily" else "%m-%d %H:%M"
+            s_str = dt.datetime.fromtimestamp(blk.start_ts).strftime(fmt)
+            e_str = dt.datetime.fromtimestamp(blk.end_ts).strftime("%H:%M")
+            badge = " [深度专注]" if blk.is_deep_focus else ""
+            lines.append(f"- {s_str}~{e_str} **{blk.label}**（{format_duration(blk.duration_sec)}）{badge}")
+        lines.append("")
+
     if period.period_type in ("weekly", "monthly") and any(d["total_sec"] > 0 for d in daily_stats):
         lines.append("## 七、每日活跃趋势")
         lines.append("| 日期 | 星期 | 活跃时长 |")
@@ -379,6 +404,12 @@ def _build_llm_prompt(data: Dict[str, Any], custom_prompt: str = "") -> Tuple[st
         f"报告标题：{period.title}",
         f"总活跃时长：{format_duration(data['total_sec'])}（活跃天数：{data['active_days']} 天）",
     ]
+    focus_metrics: Optional[FocusMetrics] = data.get("focus_metrics")
+    if focus_metrics and focus_metrics.total_sec >= 60:
+        header_lines.append(
+            f"专注指标：深度专注 {format_duration(focus_metrics.deep_focus_sec)}（{focus_metrics.deep_focus_blocks} 个专注时段），"
+            f"专注评分 {focus_metrics.focus_score}/100，平均每小时切换应用 {focus_metrics.switches_per_hour} 次"
+        )
     if data["categories"]:
         cats = ", ".join(f"{c['category']} {format_duration(c['total_sec'])}" for c in data["categories"])
         header_lines.append(f"分类时长：{cats}")

@@ -14,6 +14,7 @@ from typing import Optional, Tuple
 
 from .config import AppConfig
 from .storage import Storage
+from .wayland import get_active_window_wayland, get_idle_seconds_gnome_dbus
 
 
 def get_session_type() -> str:
@@ -110,27 +111,33 @@ class IdleDetector:
                 self._dpy = None
 
     def get_idle_seconds(self) -> float:
+        if is_wayland_session():
+            dbus_idle = get_idle_seconds_gnome_dbus()
+            if dbus_idle is not None:
+                return dbus_idle
+
         with self._lock:
-            if not self._ensure_display():
-                return 0.0
-            try:
-                self._xss.XScreenSaverQueryInfo(self._dpy, self._root, self._info)
-                return float(self._info.contents.idle) / 1000.0
-            except Exception:
-                # Reset handle so next poll attempts a clean reconnect
-                if self._info:
-                    try:
-                        self._x11.XFree(self._info)
-                    except Exception:
-                        pass
-                    self._info = None
-                if self._dpy:
-                    try:
-                        self._x11.XCloseDisplay(self._dpy)
-                    except Exception:
-                        pass
-                    self._dpy = None
-                return 0.0
+            if self._ensure_display():
+                try:
+                    self._xss.XScreenSaverQueryInfo(self._dpy, self._root, self._info)
+                    return float(self._info.contents.idle) / 1000.0
+                except Exception:
+                    # Reset handle so next poll attempts a clean reconnect
+                    if self._info:
+                        try:
+                            self._x11.XFree(self._info)
+                        except Exception:
+                            pass
+                        self._info = None
+                    if self._dpy:
+                        try:
+                            self._x11.XCloseDisplay(self._dpy)
+                        except Exception:
+                            pass
+                        self._dpy = None
+
+        dbus_idle = get_idle_seconds_gnome_dbus()
+        return dbus_idle if dbus_idle is not None else 0.0
 
 
 APP_FRIENDLY_NAMES = {
@@ -492,7 +499,11 @@ class ActivityRecorder:
             self._last_poll_ts = ts
             return snap
 
-        win = get_active_window_x11()
+        win = None
+        if is_wayland_session():
+            win = get_active_window_wayland()
+        if win is None:
+            win = get_active_window_x11()
         if not win:
             self._finalize_short_active_session()
             self.reset_session()

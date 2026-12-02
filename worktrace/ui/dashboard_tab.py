@@ -24,6 +24,7 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
+from ..analytics import build_work_blocks, compute_focus_metrics
 from ..collector import WindowSnapshot, is_wayland_session
 from ..storage import Storage
 from ..summarizer import format_duration, make_daily_period
@@ -184,10 +185,11 @@ class DashboardTab(QWidget):
         date_row.addWidget(self.refresh_btn)
         root.addLayout(date_row)
 
-        # 3. 4 Metric Cards
+        # 3. 5 Metric Cards
         cards_row = QHBoxLayout()
         cards_row.setSpacing(10)
         self.card_active_val = self._make_stat_card(cards_row, "有效工作时长", "0分钟")
+        self.card_focus_val = self._make_stat_card(cards_row, "深度专注 / 评分", "0分钟 / -")
         self.card_code_val = self._make_stat_card(cards_row, "代码改动 (提交/未提交)", "0 / 0")
         self.card_cmd_val = self._make_stat_card(cards_row, "关键终端命令", "0 条")
         self.card_notes_val = self._make_stat_card(cards_row, "笔记 / 视觉洞察", "0 / 0")
@@ -249,14 +251,19 @@ class DashboardTab(QWidget):
         t_lay = QVBoxLayout(table_card)
         t_lay.setContentsMargins(14, 10, 14, 10)
         t_hdr = QHBoxLayout()
-        t_title = QLabel("活动时间线（自动解析项目与编辑文件，右键可删除）")
+        t_title = QLabel("活动时间线（自动合并工作块，切到原始流水可右键删除）")
         t_title.setStyleSheet("font-weight: 700; font-size: 13px;")
+        self.timeline_mode_combo = QComboBox()
+        self.timeline_mode_combo.addItems(["语义工作块（推荐）", "原始活动流水"])
+        self.timeline_mode_combo.currentIndexChanged.connect(self._on_timeline_mode_changed)
+        self._timeline_mode = "blocks"
         self.search_input = QLineEdit()
         self.search_input.setPlaceholderText("搜索应用、项目、文件名或标题...")
-        self.search_input.setFixedWidth(250)
+        self.search_input.setFixedWidth(230)
         self.search_input.textChanged.connect(self._refresh_table_only)
         t_hdr.addWidget(t_title)
         t_hdr.addStretch(1)
+        t_hdr.addWidget(self.timeline_mode_combo)
         t_hdr.addWidget(self.search_input)
         t_lay.addLayout(t_hdr)
 
@@ -323,6 +330,10 @@ class DashboardTab(QWidget):
         self._chart_mode = ["app", "category", "project"][idx]
         self.refresh_data()
 
+    def _on_timeline_mode_changed(self, idx: int) -> None:
+        self._timeline_mode = "blocks" if idx == 0 else "raw"
+        self._refresh_table_only()
+
     def _submit_quick_note(self) -> None:
         text = self.quick_note_input.text().strip()
         if not text:
@@ -365,7 +376,7 @@ class DashboardTab(QWidget):
                     title = title[:62] + "..."
                 if not snapshot.app_class and is_wayland_session():
                     self.live_window_label.setText(
-                        "当前为 Wayland 会话，X11 窗口采集受限（建议切换 Xorg 会话，或依赖 Git/终端/视觉采集）"
+                        "当前为 Wayland 会话：可在「偏好设置」一键开启 GNOME Wayland 扩展以采集前台窗口"
                     )
                 else:
                     self.live_window_label.setText(f"当前：[{snapshot.app_name}{ctx}]  {title}")
@@ -388,8 +399,21 @@ class DashboardTab(QWidget):
         cmds = self.storage.get_shell_commands(s_ts, e_ts)
         notes = self.storage.get_notes(s_ts, e_ts)
         insights = self.storage.get_screen_insights(s_ts, e_ts)
+        all_acts = self.storage.get_activities(s_ts, e_ts, limit=None)
+        blocks = build_work_blocks(all_acts)
+        focus = compute_focus_metrics(all_acts, blocks=blocks)
 
         self.card_active_val.setText(format_duration(total_sec))
+        if focus.total_sec >= 60:
+            self.card_focus_val.setText(f"{format_duration(focus.deep_focus_sec)} / {focus.focus_score}分")
+            self.card_focus_val.setToolTip(
+                f"深度专注块：{focus.deep_focus_blocks} 个（≥20分钟）\n"
+                f"最长专注：{format_duration(focus.longest_focus_sec)}\n"
+                f"应用切换：{focus.context_switches} 次（{focus.switches_per_hour}/小时）"
+            )
+        else:
+            self.card_focus_val.setText("0分钟 / -")
+            self.card_focus_val.setToolTip("累计活跃满 1 分钟后自动计算专注度评分")
         uncommitted_repos = len({s.repo_path for s in snaps})
         self.card_code_val.setText(f"{len(commits)} 提交 / {uncommitted_repos} 仓库在研")
         self.card_cmd_val.setText(f"{len(cmds)} 条")
@@ -425,31 +449,62 @@ class DashboardTab(QWidget):
 
     def _refresh_table_only(self) -> None:
         period = make_daily_period(self._current_date)
-        rows = self.storage.get_activities(
-            period.start_ts,
-            period.end_ts,
-            search=self.search_input.text(),
-            limit=300,
-        )
+        search_q = self.search_input.text().strip()
         self.table.setUpdatesEnabled(False)
         try:
-            self.table.setRowCount(len(rows))
-            for i, rec in enumerate(rows):
-                s_str = dt.datetime.fromtimestamp(rec.start_ts).strftime("%H:%M:%S")
-                e_str = dt.datetime.fromtimestamp(rec.end_ts).strftime("%H:%M:%S")
-                item0 = QTableWidgetItem(f"{s_str} - {e_str}")
-                item0.setData(Qt.UserRole, rec.id)
-                self.table.setItem(i, 0, item0)
-                self.table.setItem(i, 1, QTableWidgetItem(rec.app_name))
+            if self._timeline_mode == "blocks":
+                self.table.setHorizontalHeaderLabels(["时间段", "工作主题", "涉及应用", "分类", "核心文件 / 详情", "时长"])
+                acts = self.storage.get_activities(period.start_ts, period.end_ts, limit=None)
+                blocks = build_work_blocks(acts)
+                blocks.reverse()  # newest first
+                if search_q:
+                    q_low = search_q.lower()
+                    blocks = [
+                        b for b in blocks
+                        if q_low in b.label.lower()
+                        or q_low in b.category.lower()
+                        or any(q_low in a.lower() for a in b.apps)
+                        or any(q_low in f.lower() for f in b.files)
+                    ]
+                self.table.setRowCount(len(blocks))
+                for i, blk in enumerate(blocks[:200]):
+                    s_str = dt.datetime.fromtimestamp(blk.start_ts).strftime("%H:%M:%S")
+                    e_str = dt.datetime.fromtimestamp(blk.end_ts).strftime("%H:%M:%S")
+                    item0 = QTableWidgetItem(f"{s_str} - {e_str}")
+                    item0.setData(Qt.UserRole, None)
+                    self.table.setItem(i, 0, item0)
+                    prefix = "🔥 " if blk.is_deep_focus else ""
+                    self.table.setItem(i, 1, QTableWidgetItem(f"{prefix}{blk.label}"))
+                    self.table.setItem(i, 2, QTableWidgetItem(", ".join(blk.apps[:3]) or "-"))
+                    self.table.setItem(i, 3, QTableWidgetItem(blk.category))
+                    detail = ", ".join(blk.files[:4]) if blk.files else f"切换 {blk.switches} 次"
+                    self.table.setItem(i, 4, QTableWidgetItem(detail))
+                    self.table.setItem(i, 5, QTableWidgetItem(format_duration(blk.duration_sec)))
+            else:
+                self.table.setHorizontalHeaderLabels(["时间段", "应用", "项目 / 文件", "分类", "窗口标题", "时长"])
+                rows = self.storage.get_activities(
+                    period.start_ts,
+                    period.end_ts,
+                    search=search_q,
+                    limit=300,
+                )
+                self.table.setRowCount(len(rows))
+                for i, rec in enumerate(rows):
+                    s_str = dt.datetime.fromtimestamp(rec.start_ts).strftime("%H:%M:%S")
+                    e_str = dt.datetime.fromtimestamp(rec.end_ts).strftime("%H:%M:%S")
+                    item0 = QTableWidgetItem(f"{s_str} - {e_str}")
+                    item0.setData(Qt.UserRole, rec.id)
+                    self.table.setItem(i, 0, item0)
+                    self.table.setItem(i, 1, QTableWidgetItem(rec.app_name))
 
-                if rec.project_name and rec.file_name:
-                    ctx = f"{rec.project_name} / {rec.file_name}"
-                else:
-                    ctx = rec.project_name or rec.file_name or "-"
-                self.table.setItem(i, 2, QTableWidgetItem(ctx))
-                self.table.setItem(i, 3, QTableWidgetItem(rec.category))
-                self.table.setItem(i, 4, QTableWidgetItem(rec.window_title))
-                self.table.setItem(i, 5, QTableWidgetItem(format_duration(rec.duration_sec)))
+                    if rec.project_name and rec.file_name:
+                        ctx = f"{rec.project_name} / {rec.file_name}"
+                    else:
+                        ctx = rec.project_name or rec.file_name or "-"
+                    self.table.setItem(i, 2, QTableWidgetItem(ctx))
+                    self.table.setItem(i, 3, QTableWidgetItem(rec.category))
+                    self.table.setItem(i, 4, QTableWidgetItem(rec.window_title))
+                    self.table.setItem(i, 5, QTableWidgetItem(format_duration(rec.duration_sec)))
         finally:
             self.table.setUpdatesEnabled(True)
 
@@ -461,6 +516,8 @@ class DashboardTab(QWidget):
         if not item:
             return
         rec_id = item.data(Qt.UserRole)
+        if rec_id is None:
+            return
         menu = QMenu(self)
         act_del = menu.addAction("删除此条记录")
         if menu.exec_(self.table.viewport().mapToGlobal(pos)) == act_del:

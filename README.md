@@ -24,6 +24,13 @@
    - 综合代码 Diff、未提交改动、编辑文件、终端命令、视觉洞察和手动笔记，回答**“完成了什么功能、修改了哪些模块、排查解决了什么问题”**。
    - 支持大模型 AI 总结（DeepSeek / OpenAI / 通义千问 / Gemini / 本地 Ollama）与离线本地统计模板兜底。
 
+6. **GNOME Wayland 原生支持、专注度分析、记忆检索、MCP 与外部推送**
+   - **Wayland 原生窗口与空闲采集**：自动接入 `org.gnome.Mutter.IdleMonitor` 空闲检测，并可在「偏好设置」中一键安装轻量 GNOME Shell 45/46+ 扩展实现 Wayland 窗口标题采集。
+   - **深度专注分析与语义工作块**：自动统计深度专注时长（≥20 分钟专注块）、专注评分与切窗频率，并将碎片窗口合并为可读的工作时段。
+   - **工作记忆全文检索 & AI 问答**：基于本地 SQLite FTS5 全文索引，毫秒级检索历史代码改动、命令、笔记与报告，并支持自然语言提问。
+   - **只读本地 MCP Server**：内置零依赖 `python3 -m worktrace.mcp_server`，可供 Antigravity / Cursor / Claude Code 直接查询近期工作上下文。
+   - **Obsidian & 飞书/钉钉/企微 Webhook**：支持一键或自动将报告同步至 Obsidian 日记并推送到群机器人。
+
 ## 依赖与运行环境
 
 - **系统环境**：推荐 Ubuntu **X11 / Xorg** 桌面环境（Wayland 下窗口焦点/截屏采集受限，但 Git、终端命令与手动笔记仍可正常工作）。需要系统已安装 `xprop`（通常随 `x11-utils` 自带）。
