@@ -1,0 +1,42 @@
+# WorkTrace 工作迹 — Ubuntu 自动工作记录与智能总结助手
+
+打开软件即可在后台静默记录你**具体干了什么工作**（不仅是用了什么软件，更能理解你在写/改什么代码、跑了什么命令、解决了什么问题），并自动生成 **日报 / 周报 / 月报**。
+
+## 核心能力（v1.1 深度工作内容感知）
+
+1. **Git 提交 Diff + 未提交代码改动快照（默认开启）**
+   - 不仅读取 Git commit 标题，还会提取每次提交的**修改文件与函数级代码 Diff 摘要**。
+   - **未提交工作区快照**：即使写了一整天代码还没 `git commit`，也会定时（以及生成报告前）自动捕获工作区 `git diff` 摘要，知道你在哪个仓库、修改了哪些文件与函数。
+
+2. **VS Code / IDE / 终端上下文结构化解析（默认开启）**
+   - 自动从窗口标题解析 **项目名** 与 **正在编辑的文件名**（如 `ros2_lcm_bridge / bridge_node.cpp`），按项目聚合耗时与改动。
+
+3. **终端关键命令历史采集（默认开启）**
+   - 增量采集 `~/.bash_history` 与 `~/.zsh_history` 中的编译、测试、训练、调试命令（如 `colcon build`、`pytest`、`python train.py`、`ros2 launch`）。
+   - 自动过滤敏感密钥（`API_KEY`/`TOKEN`/`PASSWORD` 等）及 `ls`/`cd`/`clear` 等无意义噪音。
+   - *小提示*：Bash 默认在关闭终端时写入 `.bash_history`。如需每条命令实时同步，可在 `~/.bashrc` 中加入一行：`PROMPT_COMMAND="history -a; $PROMPT_COMMAND"`。
+
+4. **可选：定时屏幕视觉理解（适合浏览器调研 / 报错排查 / 仿真软件等非代码场景）**
+   - 在「偏好设置」中一键开启后，定时截屏（画面无变化或命中隐私黑名单时自动跳过），调用支持视觉理解的大模型（如 Gemini 2.5 Flash、GPT-4o-mini、通义千问 Qwen-VL、本地 Ollama `qwen2.5vl`）用 1~2 句中文提炼“此刻屏幕中具体在做什么任务或排查什么问题”。
+   - 默认开启**阅后即焚**（分析完立即删除截屏原图，只留文字摘要）。
+
+5. **日报 / 周报 / 月报智能生成**
+   - 综合代码 Diff、未提交改动、编辑文件、终端命令、视觉洞察和手动笔记，回答**“完成了什么功能、修改了哪些模块、排查解决了什么问题”**。
+   - 支持大模型 AI 总结（DeepSeek / OpenAI / 通义千问 / Gemini / 本地 Ollama）与离线本地统计模板兜底。
+
+## 快速启动
+
+- **图形方式**：在 Ubuntu 应用菜单中搜索 **WorkTrace 工作迹** 点击启动（可右键固定到 Dock）。
+- **命令行方式**：
+  ```bash
+  /home/ted/worktrace/run.sh
+  # 或
+  worktrace
+  ```
+
+## 数据与配置位置
+
+- **配置文件**：`~/.config/worktrace/config.json`（权限 `600`）
+- **本地数据库**：`~/.local/share/worktrace/worktrace.db`
+- **默认导出目录**：`~/Documents/WorkTraceReports/`
+- **开机自启项**：`~/.config/autostart/worktrace.desktop`
